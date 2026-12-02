@@ -1,0 +1,239 @@
+diff --git a/hw/dma/esp_gdma.c b/hw/dma/esp_gdma.c
+index 5b778dd..2b33d06 100644
+--- a/hw/dma/esp_gdma.c
++++ b/hw/dma/esp_gdma.c
+@@ -278,13 +278,16 @@ bool esp_gdma_get_channel_periph(ESPGdmaState *s, GdmaPeripheral periph, int dir
+ 
+     const uint32_t sel = class->periph_sel ? class->periph_sel(periph) : periph;
+ 
+-    /* Check all the channels of the GDMA */
++    /* The channel bound to the peripheral by PERI_SEL wins. */
+     for (int i = 0; i < class->m_channel_count; i++) {
+-        /* IN/OUT PERI registers have the same organization, can use any macro.
+-         * Look for the channel that was configured with the given peripheral. It must be marked as "started" too */
+-        if ( FIELD_EX32(s->ch_conf[dir][i].peripheral, GDMA_PERI_SEL, PERI_SEL) == sel ||
+-             FIELD_EX32(s->ch_conf[dir][i].link, GDMA_OUT_LINK, START)) {
+-
++        if (FIELD_EX32(s->ch_conf[dir][i].peripheral, GDMA_PERI_SEL, PERI_SEL) == sel) {
++            *chan = i;
++            return true;
++        }
++    }
++    /* Fallback kept for callers that only start the link without selecting the peripheral */
++    for (int i = 0; i < class->m_channel_count; i++) {
++        if (FIELD_EX32(s->ch_conf[dir][i].link, GDMA_OUT_LINK, START)) {
+             *chan = i;
+             return true;
+         }
+@@ -971,6 +974,8 @@ static void esp_gdma_reset_hold(Object *obj, ResetType type)
+             /* Lower the IRQ and restore it in the configuration structure */
+             qemu_irq_lower(irq);
+             config->int_state.irq = irq;
++            /* PERI_SEL resets to "no peripheral" (0x3F), not to 0 which is SPI2 */
++            config->peripheral = R_GDMA_PERI_SEL_PERI_SEL_MASK;
+             esp_gdma_reset_fifo(config);
+         }
+     }
+diff --git a/hw/meson.build b/hw/meson.build
+index b827c82..6d5fcc9 100644
+--- a/hw/meson.build
++++ b/hw/meson.build
+@@ -43,6 +43,7 @@ subdir('watchdog')
+ subdir('xen')
+ subdir('xenpv')
+ subdir('fsi')
++subdir('amoled216')
+ 
+ subdir('alpha')
+ subdir('arm')
+diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
+index 5a60acf..e13e075 100644
+--- a/hw/xtensa/esp32s3.c
++++ b/hw/xtensa/esp32s3.c
+@@ -60,7 +60,8 @@
+ #include "hw/misc/esp32s3_ds.h"
+ #include "hw/timer/esp32s3_timg.h"
+ #include "hw/timer/esp32s3_systimer.h"
+-#include "hw/gpio/esp32s3_gpio.h"
++#include "hw/amoled216/soc.h"
++#include "hw/dma/esp_gdma.h"
+ #include "hw/misc/esp32s3_xts_aes.h"
+ #include "hw/misc/esp32s3_pms.h"
+ #include "hw/net/can/esp32s3_twai.h"
+@@ -122,7 +123,9 @@ typedef struct Esp32s3SocState {
+     XtensaCPU cpu[ESP32S3_CPU_COUNT];
+     Esp32s3IntMatrixState intmatrix;
+     ESP32S3UARTState uart[ESP32S3_UART_COUNT];
+-    ESP32S3GPIOState gpio;
++    DeviceState *gpio;
++    DeviceState *spi[2];    /* GPSPI2, GPSPI3 */
++    DeviceState *i2c[2];
+     Esp32s3RngState rng;
+     Esp32S3TWAIState twai;
+ 
+@@ -755,7 +758,6 @@ static void esp32s3_machine_init(MachineState *machine)
+     object_initialize_child(OBJECT(ss), "spi1", &ss->spi1, TYPE_ESP32S3_SPI);
+     object_initialize_child(OBJECT(ss), "efuse", &ss->efuse, TYPE_ESP32S3_EFUSE);
+     object_initialize_child(OBJECT(ss), "jtag", &ss->jtag, TYPE_ESP32C3_JTAG);
+-    object_initialize_child(OBJECT(ss), "gpio", &ss->gpio, TYPE_ESP32S3_GPIO);
+     object_initialize_child(OBJECT(ss), "rng", &ss->rng, TYPE_ESP32S3_RNG);
+ 
+     object_initialize_child(OBJECT(ss), "clock", &ss->clock, TYPE_ESP32S3_CLOCK);
+@@ -772,7 +774,9 @@ static void esp32s3_machine_init(MachineState *machine)
+     object_initialize_child(OBJECT(ss), "timg0", &ss->timg[0], TYPE_ESP32S3_TIMG);
+     object_initialize_child(OBJECT(ss), "timg1", &ss->timg[1], TYPE_ESP32S3_TIMG);
+     object_initialize_child(OBJECT(ss), "systimer", &ss->systimer, TYPE_ESP32S3_SYSTIMER);
+-    object_initialize_child(OBJECT(ss), "rgb", &ss->rgb, TYPE_ESP_RGB);
++    if (!amoled216_is_board(machine)) {
++        object_initialize_child(OBJECT(ss), "rgb", &ss->rgb, TYPE_ESP_RGB);
++    }
+ 
+     DeviceState* intmatrix_dev = DEVICE(&ss->intmatrix);
+     {
+@@ -884,11 +888,16 @@ static void esp32s3_machine_init(MachineState *machine)
+     }
+ 
+ 
+-    /* GPIO realization */
++    /* GPIO + IO_MUX realization */
+     {
+-        sysbus_realize(SYS_BUS_DEVICE(&ss->gpio), &error_fatal);
+-        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->gpio), 0);
+-        memory_region_add_subregion_overlap(sys_mem, DR_REG_GPIO_BASE, mr, 0);
++        ss->gpio = qdev_new(TYPE_ESP32S3_GPIO_FULL);
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(ss->gpio), &error_fatal);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_GPIO_BASE,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(ss->gpio), 0), 0);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_IO_MUX_BASE,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(ss->gpio), 1), 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(ss->gpio), 0,
++                           qdev_get_gpio_in(intmatrix_dev, ETS_GPIO_INTR_SOURCE));
+     }
+ 
+     {
+@@ -989,8 +998,8 @@ static void esp32s3_machine_init(MachineState *machine)
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_AES_XTS_BASE, mr, 0);
+     }
+ 
+-    /* RGB display realization */
+-    {
++    /* RGB display realization (virtual framebuffer; the AMOLED board has its own panel model) */
++    if (!amoled216_is_board(machine)) {
+         /* Give the internal RAM memory region to the display */
+         ss->rgb.intram = dram;
+         sysbus_realize(SYS_BUS_DEVICE(&ss->rgb), &error_fatal);
+@@ -999,8 +1008,43 @@ static void esp32s3_machine_init(MachineState *machine)
+         memory_region_add_subregion_overlap(sys_mem, esp32s3_memmap[ESP32S3_MEMREGION_FRAMEBUF].base, &ss->rgb.vram, 0);
+     }
+ 
++    /* GPSPI2 / GPSPI3 masters */
++    {
++        const hwaddr base[2] = { DR_REG_SPI2_BASE, DR_REG_SPI3_BASE };
++        const int src[2] = { ETS_SPI2_INTR_SOURCE, ETS_SPI3_INTR_SOURCE };
++        const uint32_t periph[2] = { GDMA_SPI2, GDMA_SPI3 };
++        for (int i = 0; i < 2; i++) {
++            ss->spi[i] = qdev_new(TYPE_ESP32S3_GPSPI);
++            object_property_set_link(OBJECT(ss->spi[i]), "gdma", OBJECT(&ss->gdma), &error_fatal);
++            object_property_set_uint(OBJECT(ss->spi[i]), "gdma-periph", periph[i], &error_fatal);
++            sysbus_realize_and_unref(SYS_BUS_DEVICE(ss->spi[i]), &error_fatal);
++            memory_region_add_subregion_overlap(sys_mem, base[i],
++                                                sysbus_mmio_get_region(SYS_BUS_DEVICE(ss->spi[i]), 0), 0);
++            sysbus_connect_irq(SYS_BUS_DEVICE(ss->spi[i]), 0, qdev_get_gpio_in(intmatrix_dev, src[i]));
++        }
++    }
++
++    /* I2C controllers */
++    {
++        const hwaddr base[2] = { DR_REG_I2C_EXT_BASE, DR_REG_I2C1_EXT_BASE };
++        const int src[2] = { ETS_I2C_EXT0_INTR_SOURCE, ETS_I2C_EXT1_INTR_SOURCE };
++        for (int i = 0; i < 2; i++) {
++            ss->i2c[i] = qdev_new(TYPE_ESP32S3_I2C);
++            sysbus_realize_and_unref(SYS_BUS_DEVICE(ss->i2c[i]), &error_fatal);
++            memory_region_add_subregion_overlap(sys_mem, base[i],
++                                                sysbus_mmio_get_region(SYS_BUS_DEVICE(ss->i2c[i]), 0), 0);
++            sysbus_connect_irq(SYS_BUS_DEVICE(ss->i2c[i]), 0, qdev_get_gpio_in(intmatrix_dev, src[i]));
++        }
++    }
++
++    if (amoled216_is_board(machine)) {
++        const Amoled216SocLinks links = {
++            .gpio = ss->gpio, .spi2 = ss->spi[0], .i2c0 = ss->i2c[0], .i2c1 = ss->i2c[1],
++        };
++        amoled216_board_init(machine, &links);
++    }
++
+     esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.rmt", DR_REG_RMT_BASE, 0x1000);
+-    esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.iomux", DR_REG_IO_MUX_BASE, 0x2000);
+ 
+     
+     esp32s3_machine_init_sd(ss);
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+index dd88115..ceef8c7 100644
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -93,6 +93,9 @@ static void cocoa_switch(DisplayChangeListener *dcl,
+ };
+ static DisplayChangeListener dcl = {
+     .ops = &dcl_ops,
++    /* Sample the guest display at ~120 Hz so that 60 Hz guest animation shows every frame
++     * (the 30 ms default would drop every other one) */
++    .update_interval = 8,
+ };
+ static QKbdState *kbd;
+ static int cursor_hide = 1;
+@@ -624,7 +627,13 @@ - (void) resizeWindow
+     [[self window] setContentAspectRatio:NSMakeSize(screen.width, screen.height)];
+ 
+     if (!([[self window] styleMask] & NSWindowStyleMaskResizable)) {
+-        [[self window] setContentSize:NSMakeSize(screen.width, screen.height)];
++        /* One surface pixel per physical pixel: on a Retina screen the window (in points) is
++         * the surface size divided by the backing scale, so nothing is resampled again */
++        CGFloat k = [[self window] backingScaleFactor];
++        if (k < 1) {
++            k = 1;
++        }
++        [[self window] setContentSize:NSMakeSize(screen.width / k, screen.height / k)];
+         [[self window] center];
+     } else if ([[self window] styleMask] & NSWindowStyleMaskFullScreen) {
+         [[self window] setContentSize:[self fixAspectRatio:[self screenSafeAreaSize]]];
+@@ -1335,6 +1344,14 @@ - (void)applicationDidFinishLaunching: (NSNotification *) note
+ {
+     COCOA_DEBUG("QemuCocoaAppController: applicationDidFinishLaunching\n");
+     allow_events = true;
++    /*
++     * The guest runs on timers: App Nap would throttle them as soon as the window is
++     * covered, slowing the emulated board down several times. Keep the process awake for its
++     * whole life (the activity token is retained and never released).
++     */
++    [[[NSProcessInfo processInfo]
++        beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
++                          reason:@"guest emulation"] retain];
+ }
+ 
+ - (void)applicationWillTerminate:(NSNotification *)aNotification
+diff --git a/util/qemu-timer.c b/util/qemu-timer.c
+index ffe9a3c..08d3bd3 100644
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -341,6 +341,21 @@ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
+         return ppoll((struct pollfd *)fds, nfds, &ts, NULL);
+     }
+ #else
++    /*
++     * g_poll() only takes milliseconds, rounded up: every sub-millisecond timer
++     * (an emulated SPI or I2C transfer, a display line) would fire up to 1 ms late
++     * and stretch the guest's waits several times. Spin briefly instead.
++     */
++    if (timeout > 0 && timeout < 2 * SCALE_MS) {
++        const int64_t end = get_clock() + timeout;
++        do {
++            int r = g_poll(fds, nfds, 0);
++            if (r) {
++                return r;
++            }
++        } while (get_clock() < end);
++        return 0;
++    }
+     return g_poll(fds, nfds, qemu_timeout_ns_to_ms(timeout));
+ #endif
+ }

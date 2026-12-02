@@ -1,0 +1,81 @@
+---
+name: emulator-verify
+description: Build the AMOLED-2.16 firmware and verify a change in the board emulator — smoke test, scripted gestures, screenshots and animation frame captures, reading STATS. Use after any firmware change and whenever a visual or timing claim needs proof.
+---
+
+# Build and verify in the emulator
+
+Every firmware change ends here: build, run the smoke test, look at the screen. Tests alone are
+not proof for UI work — capture frames and look at them.
+
+## Build
+
+```bash
+tools/build_firmware.sh 2>&1 | grep -E 'error|warning:|binary size'   # -> firmware/build/flash_image.bin (16 MB)
+emulator/build.sh                                                      # after changes in emulator/src or patches
+```
+
+- Warnings are errors (`-Wextra -Werror`). An empty grep = clean build.
+- `fatal: No names found` during the build is harmless.
+- PATH quirk: build scripts use `emulator/.venv` (a broken depot_tools ninja is on PATH).
+
+## Smoke test (must pass)
+
+```bash
+python3 tools/emu_smoke.py --out /tmp/smoke 2>&1 | grep -E 'FAIL|PASS|torn|drag|reboot'
+```
+
+- Runs headless with `--icount-fast` on a **copy** of the image (the emulator writes flash),
+  then reboots from that flash to check persistence. Artifacts (PPM shots, console log) in `--out`.
+- Checks: boot, 60 fps loop, idle draws nothing, drag at 60 fps with every frame < 16.6 ms,
+  `torn=0`, gestures and app flows via `STATS` fields, pixel colours of key widgets.
+- When UI layout changes, update coordinates in `tools/emu_smoke.py` — read the screenshot to
+  get them; never guess. Prefer expectations that are robust to ±1 touch sample.
+
+## Look at the screen
+
+```bash
+emulator/.venv/bin/python tools/emu_capture.py "tap 140 120" frames:open:16:20 shot:settings \
+    "swipe 240 476 240 250 1200" now:mid shot:switcher
+```
+
+Then `read /tmp/amoled216-capture/sheet.png` (contact sheet) or single `NN_name.png`.
+
+- Step commands are control-socket commands (below). `touch down/move/up` lets you hold a
+  finger mid-gesture — put `wait:MS` between them, otherwise the whole stroke lands in one
+  touch scan and the firmware sees a tap.
+- A frame shot during a panel write can look skewed for one frame — compare neighbours before
+  calling it a bug.
+- Shimmer/jitter check: compute per-frame mean pixel difference between consecutive frames
+  (PIL `ImageChops.difference`) — a long tail of small non-zero diffs = visible jitter.
+
+## Control socket (`help` lists all)
+
+`touch down|move X Y`, `touch up`, `tap X Y [MS]`, `swipe X0 Y0 X1 Y1 MS`,
+`key pwr|pwr-long|boot-down|boot-up`, `shot PATH.ppm`, `stats`, `scale K`, `window N`.
+Gestures emit `event gesture-done`. `stats` → panel model counters incl. `torn`, `brightness`,
+`vtime_ms` (guest time).
+
+## STATS line (firmware console, once per guest second)
+
+`fps` scan passes/s (60 expected) · `frame_ms`/`max_frame_ms` busy time of drawn frames
+(budget 16.6) · `render_ms` · `drawn` frames that sent pixels · `rows` avg damaged rows ·
+`missed` scan passes without a frame · `late` frames pushed to the next pass by slow callbacks ·
+shell state: `shade wifi bt app running switcher cards page battery bright`.
+Parse with `emu_smoke.stats_fields(line)`; match whole lines with `emu_smoke.STATS_LINE`
+(the log is read while the guest writes it).
+
+## Emulator modes (`emulator/run.sh`)
+
+- default: guest time = host time; rare tears from host stalls. For the user's interactive use.
+- `--icount`: deterministic CPU (~250 MIPS), idle in real time, ~0.8× real time under load.
+- `--icount-fast`: idle skipped, guest clock races ahead (clocks/uptime "fly") — tests only.
+- `--headless`, `--scale K` (1 = true panel size), `--control PATH`, `--serial FILE`, `-- QEMU args`.
+- QMP `screendump` corrupts images whose width × 3 is not a multiple of 4 — use `shot`.
+
+## Interpreting results
+
+- Emulator timing ≠ hardware (no PSRAM/cache model). Treat < 14 ms frames as "probably OK",
+  15–16.6 ms as a risk to re-check on the board, and say so in the report.
+- One `missed=1` at an app transition = the snapshot frame (known, ~30 ms, no tear).
+- Report what was exercised: smoke PASS line, worst frame, torn count, screenshots viewed.

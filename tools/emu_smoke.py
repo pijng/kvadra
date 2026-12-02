@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+"""Smoke test: run the firmware in the board emulator headless and check display, touch and the
+system layer.
+
+Checks:
+  - firmware boots and reports the panel and the touch controller;
+  - the panel shows a picture, and the open shade shows the Wi-Fi tile in its "on" colour;
+  - the QSPI traffic is valid for the CO5300 (no rejected transactions);
+  - with deterministic emulator time (--icount-fast: ~250 MIPS, no host jitter, idle time skipped)
+    the frame loop holds
+    60 fps and no scan pass shows parts of two frames (torn=0 in the panel model).
+  - a scripted swipe reaches the firmware as touch reports with display coordinates;
+  - the quick settings shade: opens by a pull from the top edge, tiles toggle on tap, closes by
+    swipe up, by tap below it, and springs back after a short slow pull;
+  - home screen pages: swiped sideways;
+  - apps: an icon opens Settings / System, Settings changes brightness and switches, the shade
+    works over an app and the app follows changes made there; home by the back button, by a
+    swipe from the left edge and by a flick up from the bottom; apps keep running;
+  - app switcher: a slow pull up from the bottom opens it with a card per running app, a tap on
+    a card opens that app, a card flicked up closes its app, a tap outside goes home;
+  - settings survive a reboot (NVS in flash).
+
+The emulator writes to its flash image, so the test runs on a copy in --out.
+
+Usage: tools/emu_smoke.py [--image PATH] [--out DIR] [--seconds N]
+Exit code 0 on success. Screenshots (PPM) and the console logs are left in --out.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STATS_RE = re.compile(r"STATS fps=([\d.]+) frame_ms=([\d.]+) scanline=(\d+) touches=(\d+) down=(\d) x=(-?\d+) y=(-?\d+)")
+# A whole STATS line (the console log is read while the guest is still writing it)
+STATS_LINE = r"STATS [^\n]*\n"
+
+
+def stats_fields(line):
+    """STATS line -> {name: int, float or str}"""
+    out = {}
+    for k, v in re.findall(r"(\w+)=(\S+)", line):
+        try:
+            out[k] = int(v)
+        except ValueError:
+            try:
+                out[k] = float(v)
+            except ValueError:
+                out[k] = v
+    return out
+
+
+def wait_splash(log, timeout, pos):
+    """Wait for the first STATS line after the boot splash; returns the log offset after it"""
+    while True:
+        m, pos = wait_for(log, STATS_LINE, timeout, pos)
+        if stats_fields(m.group(0)).get("splash") == 0:
+            return pos
+
+
+def start_emulator(image, out, tag):
+    """Headless emulator on `image`; returns (process, console log, control socket, QMP socket)."""
+    log = os.path.join(out, f"console{tag}.log")
+    sock = os.path.join(out, f"control{tag}.sock")
+    qmp_path = os.path.join(out, f"qmp{tag}.sock")
+    open(log, "w").close()
+    proc = subprocess.Popen(
+        [os.path.join(ROOT, "emulator/run.sh"), "--headless", "--icount-fast", "--control", sock, "--serial", log,
+         image, "--", "-qmp", f"unix:{qmp_path},server=on,wait=off"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=open(os.path.join(out, f"qemu{tag}.log"), "w"))
+    return proc, log, sock, qmp_path
+
+
+def stop_emulator(proc):
+    proc.terminate()
+    try:
+        proc.wait(10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
+class Control:
+    def __init__(self, path, timeout):
+        deadline = time.time() + timeout
+        while True:
+            try:
+                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.sock.connect(path)
+                break
+            except OSError:
+                self.sock.close()
+                if time.time() > deadline:
+                    raise
+                time.sleep(0.1)
+        self.sock.settimeout(30)
+        self.buf = b""
+
+    def call(self, line):
+        self.sock.sendall(line.encode() + b"\n")
+        while True:
+            reply = self._line()
+            if not reply.startswith("event "):
+                return reply
+
+    def wait_event(self, name, timeout):
+        self.sock.settimeout(timeout)
+        while True:
+            if self._line() == f"event {name}":
+                self.sock.settimeout(30)
+                return
+
+    def _line(self):
+        while b"\n" not in self.buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("control channel closed")
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\n", 1)
+        return line.decode()
+
+
+class Qmp:
+    """QEMU monitor: host input events go through the same path as the window's mouse."""
+
+    def __init__(self, path, ctl):
+        self.ctl = ctl
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(path)
+        self.file = self.sock.makefile("rw")
+        self.file.readline()                          # greeting
+        self.call("qmp_capabilities")
+
+    def call(self, command, **arguments):
+        self.file.write(json.dumps({"execute": command, "arguments": arguments}) + "\n")
+        self.file.flush()
+        while True:
+            reply = json.loads(self.file.readline())
+            if "return" in reply or "error" in reply:
+                return reply
+
+    def _vtime_ms(self):
+        return int(re.search(r"vtime_ms=(\d+)", self.ctl.call("stats")).group(1))
+
+    def tap(self, x, y, hold_ms=80):
+        def batch(down):
+            # Button first, then the position: the order the Cocoa window uses
+            return [{"type": "btn", "data": {"down": down, "button": "left"}},
+                    {"type": "abs", "data": {"axis": "x", "value": x * 0x8000 // 480 + 8}},
+                    {"type": "abs", "data": {"axis": "y", "value": y * 0x8000 // 480 + 8}}]
+        self.call("input-send-event", events=batch(True))
+        t0 = self._vtime_ms()
+        while self._vtime_ms() - t0 < hold_ms:        # hold in guest time (icount runs unpaced)
+            pass
+        self.call("input-send-event", events=batch(False))
+
+
+def pixel(img, x, y, width=480):
+    i = (y * width + x) * 3
+    return img[i], img[i + 1], img[i + 2]
+
+
+def read_ppm(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    magic, size, _maxval, pixels = data.split(b"\n", 3)
+    if magic != b"P6":
+        raise ValueError(f"{path}: not a binary PPM")
+    w, h = map(int, size.split())
+    return w, h, pixels
+
+
+def wait_for(log_path, pattern, timeout, after=0):
+    """Return (match, offset) for the first line matching pattern after byte offset `after`."""
+    rx = re.compile(pattern)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with open(log_path, "r", errors="replace") as f:
+            f.seek(after)
+            text = f.read()
+        for m in rx.finditer(text):
+            return m, after + m.end()
+        time.sleep(0.2)
+    raise TimeoutError(f"no '{pattern}' in {log_path} within {timeout}s")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--image", default=os.path.join(ROOT, "firmware/build/flash_image.bin"))
+    ap.add_argument("--out", default=tempfile.mkdtemp(prefix="amoled216-smoke-"))
+    ap.add_argument("--seconds", type=float, default=120, help="timeout for each step (host time)")
+    args = ap.parse_args()
+
+    os.makedirs(args.out, exist_ok=True)
+    image = os.path.join(args.out, "flash.bin")
+    shutil.copyfile(args.image, image)
+    proc, log, sock, qmp_path = start_emulator(image, args.out, "")
+    failures = []
+    final_bright = None
+    try:
+        ctl = Control(sock, timeout=30)
+
+        m, pos = wait_for(log, r"BOOT ok panel_id=(\S+) touch=(\w+)", args.seconds)
+        print(f"boot: panel_id={m.group(1)} touch={m.group(2)}")
+        if m.group(2) != "ok":
+            failures.append("touch controller not found by the firmware")
+
+        # The boot splash: the name fades in and the screen fades out to the home screen
+        pos = wait_splash(log, args.seconds, pos)
+        # Skip the second in which it ended; judge the next one
+        m, pos = wait_for(log, r"STATS fps=([\d.]+) .* drawn=(\d+)", args.seconds, pos)
+        print(f"stats: {m.group(0)}")
+        if not 59.5 <= float(m.group(1)) <= 60.5:
+            failures.append(f"frame loop runs at {m.group(1)} per second, expected 60 (one per scan pass)")
+        drawn = int(m.group(2))
+        print(f"idle: {drawn} frames drawn in a second (damage tracking: only the changed rows)")
+        if drawn > 2:
+            failures.append(f"{drawn} frames drawn per second while nothing moves")
+        torn0 = int(re.search(r"torn=(\d+)", ctl.call("stats")).group(1))
+
+        path = os.path.join(args.out, "start.ppm")
+        reply = ctl.call(f"shot {path}")
+        if reply.startswith("ok"):
+            w, h, a = read_ppm(path)
+            lit = sum(1 for i in range(0, len(a), 3 * 97) if a[i] or a[i + 1] or a[i + 2])
+            print(f"panel: {w}x{h}, lit samples {lit}")
+            if (w, h) != (480, 480):
+                failures.append(f"panel size {w}x{h}")
+            if lit == 0:
+                failures.append("panel is black")
+        else:
+            failures.append(f"shot failed: {reply}")
+
+        stats = ctl.call("stats")
+        print(f"emulator: {stats}")
+        rejected = int(re.search(r"rejected=(\d+)", stats).group(1))
+        if rejected:
+            failures.append(f"{rejected} QSPI transactions rejected by the CO5300 model (see qemu.log)")
+        torn = int(re.search(r"torn=(\d+)", stats).group(1)) - torn0
+        if torn:
+            failures.append(f"{torn} torn scan passes: frames are not synchronised with the panel scan")
+
+        # Swipe left to right across the middle; the firmware must see the finger moving
+        m0, pos = wait_for(log, STATS_RE.pattern, args.seconds, pos)
+        touches0 = int(m0.group(4))
+        if not ctl.call("swipe 60 240 420 240 1500").startswith("ok"):
+            failures.append("swipe command failed")
+        seen_down = []
+        deadline = time.time() + args.seconds
+        while time.time() < deadline:
+            m, pos = wait_for(log, STATS_RE.pattern, args.seconds, pos)
+            if m.group(5) == "1":
+                seen_down.append((int(m.group(6)), int(m.group(7))))
+            elif seen_down:
+                break
+        ctl.wait_event("gesture-done", args.seconds)
+        m, pos = wait_for(log, STATS_RE.pattern, args.seconds, pos)
+        touches = int(m.group(4)) - touches0
+        print(f"touch: {touches} reports during the swipe, finger seen at {seen_down}, after lift down={m.group(5)}")
+        if touches < 10:
+            failures.append(f"only {touches} touch reports for a 1.5 s swipe")
+        if not seen_down:
+            failures.append("firmware never saw the finger down")
+        elif not all(abs(y - 240) <= 2 and 60 <= x <= 420 for x, y in seen_down):
+            failures.append(f"touch coordinates off the swipe path: {seen_down}")
+        if m.group(5) != "0":
+            failures.append("finger still down after the swipe ended")
+        ctl.call("shot " + os.path.join(args.out, "after_swipe.ppm"))
+
+        # Quick settings shade: pull from the top edge, toggle tiles, close by swipe up and by tap
+        def ui_after(command):
+            nonlocal pos
+            if not ctl.call(command).startswith("ok"):
+                failures.append(f"control command failed: {command}")
+            ctl.wait_event("gesture-done", args.seconds)
+            # Skip what the console printed so far and the STATS second in progress; the next
+            # STATS line covers a whole second after the gesture, when the spring has settled
+            pos = os.path.getsize(log)
+            _, pos = wait_for(log, STATS_RE.pattern, args.seconds, pos)
+            m, pos = wait_for(log, STATS_LINE, args.seconds, pos)
+            state = stats_fields(m.group(0))
+            print(f"ui: {command:28s} -> app={state['app']} shade={state['shade']} wifi={state['wifi']} "
+                  f"bt={state['bt']} bright={state['bright']} running={state['running']} "
+                  f"switcher={state['switcher']} page={state['page']}")
+            return state
+
+        def expect(command, want, what):
+            """want: (shade, wifi, bt) or {STATS field: value}"""
+            if isinstance(want, tuple):
+                want = dict(zip(("shade", "wifi", "bt"), want))
+            got = ui_after(command)
+            wrong = {k: got.get(k) for k in want if got.get(k) != want[k]}
+            if wrong:
+                failures.append(f"{what}: got {wrong}, expected {want}")
+
+        def expect_pixel(path, x, y, rgb, what):
+            """rgb at full brightness; the panel model dims the screenshot like the real panel"""
+            _, _, img = read_ppm(path)
+            got = pixel(img, x, y)
+            level = int(re.search(r"brightness=(\d+)", ctl.call("stats")).group(1))
+            rgb = tuple(c * level // 255 for c in rgb)
+            if any(abs(a - b) > 8 for a, b in zip(got, rgb)):
+                failures.append(f"{what}: pixel ({x},{y}) is {got}, expected {rgb}")
+
+        # A slow pull: no scan pass may be skipped and every frame must fit the 16.7 ms budget.
+        # (Frames that show no change are not drawn at all: at ~1 px per touch report some
+        # reports repeat the previous position, so "drawn" is below 60 by design.)
+        ctl.call("swipe 240 4 240 300 2500")
+        pos = os.path.getsize(log)
+        _, pos = wait_for(log, STATS_RE.pattern, args.seconds, pos)
+        m, pos = wait_for(log, r"STATS .*max_frame_ms=([\d.]+) drawn=(\d+) rows=\d+ missed=(\d+)", args.seconds, pos)
+        print(f"drag: {m.group(2)} frames drawn in a second, {m.group(3)} scan passes skipped, "
+              f"worst frame {m.group(1)} ms")
+        if int(m.group(3)) or float(m.group(1)) > 16.6 or int(m.group(2)) < 40:
+            failures.append(f"during a drag: {m.group(2)} frames drawn, {m.group(3)} passes skipped, "
+                            f"worst frame {m.group(1)} ms")
+        ctl.wait_event("gesture-done", args.seconds)
+        # Let the lift reach the firmware before the next touch (one touch scan is 10 ms)
+        _, pos = wait_for(log, STATS_RE.pattern, args.seconds, os.path.getsize(log))
+        expect("tap 240 420", (0, 0, 0), "tap below the shade closes it")
+
+        expect("swipe 240 240 240 420 300", (0, 0, 0), "a swipe away from the top edge must not open the shade")
+        expect("swipe 240 4 240 330 300", (280, 0, 0), "pull from the top edge opens the shade")
+        expect("tap 124 125", (280, 1, 0), "tap on Wi-Fi turns it on")
+        expect("tap 356 125", (280, 1, 1), "tap on Bluetooth turns it on")
+        path = os.path.join(args.out, "shade_open.ppm")
+        ctl.call(f"shot {path}")
+        # Both tiles on: the left one is drawn by core 1, the right one by core 0
+        expect_pixel(path, 124, 125, (10, 132, 255), "the panel shows the Wi-Fi tile on")
+        expect_pixel(path, 420, 125, (10, 132, 255), "the panel shows the Bluetooth tile on")
+        expect("tap 124 125", (280, 0, 1), "second tap on Wi-Fi turns it off")
+        expect("swipe 240 230 240 20 300", (0, 0, 1), "swipe up closes the shade")
+        expect("swipe 240 4 240 330 300", (280, 0, 1), "the shade opens again with the tiles as left")
+        expect("tap 240 400", (0, 0, 1), "tap below the shade closes it")
+        expect("swipe 240 4 240 60 600", (0, 0, 1), "a short slow pull springs back closed")
+        # The same tap through QEMU's host input path (as a mouse in the window does): the button
+        # event comes first, the position after it, in one batch
+        expect("swipe 240 4 240 330 300", (280, 0, 1), "pull from the top edge opens the shade")
+        qmp = Qmp(qmp_path, ctl)
+        qmp.tap(124, 125)
+        m, pos = wait_for(log, STATS_RE.pattern, args.seconds, pos)
+        m, pos = wait_for(log, STATS_RE.pattern, args.seconds, pos)
+        m, pos = wait_for(log, STATS_LINE, args.seconds, pos)
+        state = stats_fields(m.group(0))
+        print(f"ui: {'host mouse tap 124 125':28s} -> shade={state['shade']} wifi={state['wifi']} bt={state['bt']}")
+        if (state["shade"], state["wifi"], state["bt"]) != (280, 1, 1):
+            failures.append(f"host mouse tap on Wi-Fi: {state}, expected shade=280 wifi=1 bt=1")
+        expect("tap 240 400", (0, 1, 1), "tap below the shade closes it")
+
+        # Home screen pages
+        expect("swipe 400 240 80 240 300", {"page": 1}, "swipe left shows the second home page")
+        expect("swipe 80 240 400 240 300", {"page": 0}, "swipe right goes back to the first page")
+
+        # Apps: icons, Settings (brightness, switches), System, home by button / edge swipe / flick
+        expect("tap 140 120", {"app": "settings", "running": 1}, "the icon opens Settings")
+        # Brightness slider: 255 puts the knob at the right end (centre x 404); 33..34 px to the
+        # left of 328 px of travel is 255 - 245 * 33.5 / 328 = 230 (either last touch sample)
+        expect("swipe 404 186 370 186 300", {"app": "settings", "bright": 230},
+               "dragging the slider lowers the brightness")
+        expect("tap 240 264", {"app": "settings", "wifi": 0}, "the Wi-Fi row turns Wi-Fi off")
+        path = os.path.join(args.out, "settings.ppm")
+        ctl.call(f"shot {path}")
+        expect_pixel(path, 402, 264, (255, 255, 255), "Settings shows Wi-Fi off (knob on the left)")
+        expect_pixel(path, 402, 320, (48, 209, 88), "Settings shows Bluetooth on (green track)")
+        expect_pixel(path, 300, 186, (10, 132, 255), "the slider is filled up to the knob")
+        expect_pixel(path, 371, 186, (255, 255, 255), "the slider knob is at the brightness")
+        # The shade works over an app, and the app sees the change made in the shade
+        expect("swipe 240 4 240 330 300", {"app": "settings", "shade": 280}, "the shade opens over an app")
+        expect("tap 124 125", {"app": "settings", "shade": 280, "wifi": 1}, "Wi-Fi tile over an app")
+        expect("tap 240 400", {"app": "settings", "shade": 0}, "tap below the shade closes it over an app")
+        path = os.path.join(args.out, "settings_after_shade.ppm")
+        ctl.call(f"shot {path}")
+        expect_pixel(path, 402, 264, (48, 209, 88), "Settings follows the Wi-Fi change made in the shade")
+        expect("swipe 4 240 300 240 300", {"app": "launcher", "running": 1}, "swipe from the left edge goes home")
+        expect("tap 340 120", {"app": "system", "running": 2}, "the icon opens System")
+        ctl.call("shot " + os.path.join(args.out, "system.ppm"))
+        expect("tap 60 64", {"app": "launcher", "running": 2}, "the back button goes home")
+        expect("tap 140 120", {"app": "settings", "running": 2}, "Settings comes back without a restart")
+        expect("swipe 240 476 240 300 120", {"app": "launcher", "switcher": 0, "running": 2},
+               "a flick up from the bottom goes home")
+
+        # App switcher
+        expect("swipe 240 476 240 250 1200", {"switcher": 1, "cards": 2}, "a slow pull up opens the switcher")
+        ctl.call("shot " + os.path.join(args.out, "switcher.ppm"))
+        expect("tap 240 248", {"app": "settings", "switcher": 0}, "a tap on the front card opens its app")
+        expect("swipe 240 476 240 250 1200", {"switcher": 1, "cards": 2, "app": "launcher"},
+               "the pull from an app opens the switcher")
+        expect("swipe 240 300 240 40 200", {"switcher": 1, "cards": 1, "running": 1},
+               "a card flicked up closes its app")
+        expect("tap 240 440", {"switcher": 0, "app": "launcher", "running": 1}, "a tap outside the cards goes home")
+        expect("swipe 240 476 240 250 1200", {"switcher": 1, "cards": 1, "app": "launcher"},
+               "a slow pull up on the home screen opens the switcher")
+        expect("swipe 240 476 240 300 300", {"switcher": 0, "app": "launcher"}, "a swipe up in the switcher goes home")
+        # Brightness slider in the shade (knob at bright=230 is near x 357, row y 216): dragging
+        # left lowers it, and it does not reach the app under the shade
+        expect("swipe 240 4 240 330 300", {"shade": 280}, "the shade opens")
+        got = ui_after("swipe 357 216 257 216 400")
+        if not got["bright"] < 200 or got["shade"] != 280:
+            failures.append(f"shade brightness slider: got bright={got['bright']} shade={got['shade']}")
+        final_bright = got["bright"]
+        expect("tap 240 400", {"shade": 0}, "tap below the shade closes it")
+
+        torn = int(re.search(r"torn=(\d+)", ctl.call("stats")).group(1)) - torn0
+        print(f"panel: {torn} torn scan passes over the whole run")
+        if torn:
+            failures.append(f"{torn} torn scan passes during the animations")
+    except Exception as e:  # noqa: BLE001 - report any harness failure as a test failure
+        failures.append(f"{type(e).__name__}: {e}")
+    finally:
+        stop_emulator(proc)
+
+    # Reboot from the same flash: the settings changed above must be there
+    if not failures:
+        proc, log, _, _ = start_emulator(image, args.out, "-reboot")
+        try:
+            _, pos = wait_for(log, r"BOOT ok", args.seconds)
+            pos = wait_splash(log, args.seconds, pos)
+            m, pos = wait_for(log, STATS_LINE, args.seconds, pos)
+            state = stats_fields(m.group(0))
+            print(f"reboot: app={state['app']} wifi={state['wifi']} bt={state['bt']} bright={state['bright']}")
+            want = {"app": "launcher", "wifi": 1, "bt": 1, "bright": final_bright}
+            wrong = {k: state.get(k) for k in want if state.get(k) != want[k]}
+            if wrong:
+                failures.append(f"settings after reboot: got {wrong}, expected {want}")
+        except Exception as e:  # noqa: BLE001
+            failures.append(f"reboot: {type(e).__name__}: {e}")
+        finally:
+            stop_emulator(proc)
+
+    print(f"artifacts: {args.out}")
+    if failures:
+        for f in failures:
+            print(f"FAIL: {f}")
+        return 1
+    print("PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,14 @@
+# 16 MB flash. App partitions start on 64 KB boundaries.
+# Name,   Type, SubType,  Offset,   Size
+nvs,      data, nvs,      0x9000,   0x6000
+otadata,  data, ota,      0xf000,   0x2000
+phy_init, data, phy,      0x11000,  0x1000
+# Crash dumps for post-mortem analysis (64 KB)
+coredump, data, coredump, 0x20000,  0x10000
+# Two firmware slots for OTA updates, 3.75 MB each
+ota_0,    app,  ota_0,    0x30000,  0x3C0000
+ota_1,    app,  ota_1,    0x3F0000, 0x3C0000
+# Speech models (wake word, command recognition) for the voice assistant
+model,    data, spiffs,   0x7B0000, 0x300000
+# Installed apps, their data and system files
+storage,  data, fat,      0xAB0000, 0x550000

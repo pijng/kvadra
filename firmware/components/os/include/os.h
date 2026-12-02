@@ -1,0 +1,201 @@
+/*
+ * Kvadra: the system layer ("OS") of the AMOLED-2.16 firmware: the API apps are written against.
+ *
+ * Apps describe their UI as a tree of nodes; the system owns the frame loop and draws the tree
+ * (60 fps, synchronised with the panel scan, only the changed rows). App callbacks — create,
+ * tap handlers, events — all run on the system UI task, one at a time, so apps need no locking.
+ *
+ * Screen layout (iOS-like): a transparent status bar on top (time, Wi-Fi, Bluetooth, battery),
+ * the home indicator at the bottom (swipe up: home or the app switcher), the quick settings
+ * shade from the top edge. Apps draw the whole screen and keep content inside the safe area.
+ *
+ * Everything here is plain C so that the same API can later be exported to loadable (WASM) apps.
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "esp_err.h"
+#include "os_assets.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define OS_NAME             "Kvadra"
+#define OS_API_VERSION      2
+#define OS_SCREEN_W         480
+#define OS_SCREEN_H         480
+/* Safe area: the status bar above it, the home indicator below it */
+#define OS_SAFE_TOP         44
+#define OS_SAFE_BOTTOM      (OS_SCREEN_H - 28)
+
+/* ---- colours: RGB565 in the panel's byte order ---- */
+
+typedef uint16_t os_color_t;
+#define OS_RGB(r, g, b) \
+    ((os_color_t)(((((r) & 0xF8) | (((g) & 0xE0) >> 5))) | (((((g) & 0x1C) << 3) | (((b) & 0xF8) >> 3)) << 8)))
+
+/* ---- events (system bus) ---- */
+
+typedef enum {
+    OS_EVT_SETTING_CHANGED = 1, /* key = setting, value = new value */
+    OS_EVT_TIME_TICK,           /* once per second; value = seconds since boot */
+    OS_EVT_APP_STARTED,         /* key = app id */
+    OS_EVT_APP_STOPPED,         /* key = app id */
+    OS_EVT_BATTERY,             /* value = percent | OS_BATTERY_CHARGING */
+} os_event_id_t;
+
+#define OS_BATTERY_CHARGING 0x100
+#define OS_KEY_MAX 16
+
+typedef struct {
+    uint16_t id;
+    int32_t value;
+    char key[OS_KEY_MAX];
+} os_event_t;
+
+/* Publish from any task. Delivered to every running app's event callback on the UI task. */
+void os_publish(const os_event_t *event);
+
+/* ---- settings (persistent, NVS) ---- */
+
+#define OS_SETTING_BRIGHTNESS   "bright"    /* 10..255, default OS_BRIGHTNESS_DEFAULT */
+#define OS_BRIGHTNESS_DEFAULT   255
+#define OS_SETTING_WIFI         "wifi"      /* 0/1 */
+#define OS_SETTING_BT           "bt"        /* 0/1 */
+
+int32_t os_setting_get(const char *key, int32_t def);
+/* Stores the value; publishes OS_EVT_SETTING_CHANGED when it changed */
+esp_err_t os_setting_set(const char *key, int32_t value);
+
+/* ---- UI nodes ---- */
+
+typedef struct os_node os_node_t;
+
+typedef enum {
+    OS_ALIGN_LEFT,      /* x is the left edge of the text */
+    OS_ALIGN_CENTER,    /* x is the centre */
+    OS_ALIGN_RIGHT,     /* x is the right edge */
+} os_align_t;
+
+/* Positions are relative to the parent */
+os_node_t *os_node_group(os_node_t *parent, int x, int y);
+os_node_t *os_node_rect(os_node_t *parent, int x, int y, int w, int h, int radius, os_color_t color);
+/* UTF-8 text, one line; y is the top of the line (ascent + descent high) */
+os_node_t *os_node_text(os_node_t *parent, int x, int y, os_font_t font, os_align_t align, os_color_t color,
+                        const char *text);
+os_node_t *os_node_icon(os_node_t *parent, int x, int y, os_icon_t icon, os_color_t color);
+/* Frosted backdrop: the blurred, darkened wallpaper under the rectangle */
+os_node_t *os_node_glass(os_node_t *parent, int x, int y, int w, int h, int radius);
+
+/*
+ * Horizontal pages, iOS home screen style: full screen width, swiped left and right with the
+ * finger and snapping to a page; page dots at dots_y (relative to the pager).
+ */
+os_node_t *os_node_pager(os_node_t *parent, int y, int h, int pages, int dots_y);
+/* Group of page i (0-based) to put content in; its origin is the page's top-left corner */
+os_node_t *os_pager_page(os_node_t *pager, int i);
+
+/*
+ * Slider, iOS style: track from (x, y) w px long, y is its centre line. The finger drags the
+ * knob, a tap on the track jumps there; cb gets every new integer value in min..max.
+ */
+typedef void (*os_slider_cb_t)(os_node_t *slider, int value, void *ctx);
+os_node_t *os_node_slider(os_node_t *parent, int x, int y, int w, int min, int max, int value, os_slider_cb_t cb,
+                          void *ctx);
+/* Set the value without calling cb (ignored while the finger holds the slider) */
+void os_slider_set(os_node_t *slider, int value);
+
+/*
+ * Vertical scroll view, iOS style: a w x h viewport at (x, y) that cuts its content; the finger
+ * scrolls it with momentum and rubber-band ends, an indicator shows while it moves. Put content
+ * under os_scroll_content() (its origin is the viewport's top-left at offset 0); the scrollable
+ * height follows the content.
+ */
+os_node_t *os_node_scroll(os_node_t *parent, int x, int y, int w, int h);
+os_node_t *os_scroll_content(os_node_t *scroll);
+/* Current offset in px (0 = top) */
+int os_scroll_offset(os_node_t *scroll);
+/* node (a group) fades in as the offset goes from `from` to `to`: e.g. the compact title in a
+ * fixed header once the large title has scrolled away */
+void os_scroll_link_opacity(os_node_t *scroll, os_node_t *node, int from, int to);
+
+void os_node_set_pos(os_node_t *node, int x, int y);
+void os_node_set_size(os_node_t *node, int w, int h);
+void os_node_set_color(os_node_t *node, os_color_t color);
+void os_node_set_text(os_node_t *node, const char *text);
+void os_node_set_visible(os_node_t *node, bool visible);
+/* Rectangles: 255 = opaque, 0 = invisible (still tappable); blends over what is below */
+void os_node_set_opacity(os_node_t *node, uint8_t opacity);
+
+/* Width of the text in pixels */
+int os_text_width(os_font_t font, const char *text);
+
+typedef void (*os_tap_cb_t)(os_node_t *node, void *ctx);
+/* Call cb when the node is tapped (its area) */
+void os_node_on_tap(os_node_t *node, os_tap_cb_t cb, void *ctx);
+
+/* Destroys the node and its children */
+void os_node_destroy(os_node_t *node);
+
+/* ---- apps ---- */
+
+typedef struct {
+    const char *id;
+    const char *name;
+    os_color_t color;                       /* home screen icon background */
+    os_icon_t icon;                         /* home screen icon */
+    void (*create)(os_node_t *root);        /* build the UI under root (full screen) */
+    void (*destroy)(void);                  /* optional: release app state; nodes are freed by the system */
+    void (*event)(const os_event_t *event); /* optional: bus events (also while in the background) */
+} os_app_t;
+
+/*
+ * Open an app: started if it is not running, brought to the front otherwise. Apps stay loaded
+ * when the user leaves them (the app switcher shows them) until closed there.
+ * Takes effect after the current callback returns.
+ */
+void os_app_launch(const char *id);
+/* Leave the foreground app (it keeps running) and go to the home screen */
+void os_app_home(void);
+/* Registered apps, in registration order */
+size_t os_app_list(const os_app_t **out, size_t max);
+const os_app_t *os_app_foreground(void);
+/* The home screen tells where an app's icon is: apps open out of it and shrink back into it */
+void os_app_set_icon_node(const os_app_t *app, os_node_t *node);
+
+/* ---- system status ---- */
+
+typedef struct {
+    float fps;                  /* frame loop rate (scan passes) */
+    uint32_t frames_drawn;      /* frames that sent pixels, since boot */
+    size_t free_internal;       /* bytes */
+    size_t free_psram;
+    uint64_t storage_total;     /* app storage partition, bytes */
+    uint64_t storage_free;
+    const char *firmware_version;
+    const char *firmware_slot;  /* running OTA slot */
+    int battery_percent;        /* -1: unknown */
+    bool charging;
+    int running_apps;
+} os_status_t;
+
+void os_get_status(os_status_t *out);
+
+/* ---- start ---- */
+
+typedef struct {
+    const os_app_t *const *apps;
+    size_t napps;
+    const char *home;           /* id of the home app (launcher) */
+} os_config_t;
+
+/* Start the system services and the UI task. Display and touch must be initialised. */
+esp_err_t os_start(const os_config_t *config);
+
+#ifdef __cplusplus
+}
+#endif

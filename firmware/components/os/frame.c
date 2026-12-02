@@ -1,0 +1,259 @@
+/*
+ * Frame loop: one frame per panel scan pass. Shell logic (input, apps, animations), then
+ * scene_prepare, then only the damaged rows are rendered in bands on two cores and sent by the
+ * co5300 driver.
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include "co5300.h"
+#include "cst9220.h"
+#include "esp_check.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "os_internal.h"
+
+static const char *TAG = "os.frame";
+
+#define W OS_SCREEN_W
+#define H OS_SCREEN_H
+
+#define UI_CORE             1
+#define HELPER_CORE         0
+#define UI_PRIO             5
+#define UI_STACK            8192
+#define SNAP_BAND           16
+
+/* Frame pacing by the panel scan (see wait_scan_window) */
+#define SCAN_START          300
+#define SCAN_START_END      400
+
+static float s_fps;
+static uint32_t s_frames_drawn;
+
+/* ---- frame pacing by the panel scan (CO5300 Get Scan Line, 0x45) ----
+ *
+ * The panel shows GRAM rows as its scan passes them. A frame written while the scan runs would
+ * show the old frame above the scan line and the new one below it (a tear) — unless the write
+ * never crosses the scan. Our write (~33 rows/ms at 80 MHz) is a bit faster than the scan
+ * (~30 rows/ms at 60 Hz). Starting the write at row 0 while the scan is at row b:
+ *   - the write would catch up with the scan in this pass at row ~11 * b: needs b >~ 45;
+ *   - the next pass must not catch up with the write: the scan has (lines - b) rows to go
+ *     before it comes back to row 0, which tolerates a write up to ~22 ms long for b = 300.
+ * So each frame starts when the scan is in [SCAN_START, SCAN_START_END), once per pass.
+ */
+static uint16_t s_scan_lines = H;   /* scan lines per pass incl. blanking, learnt from reads */
+
+static uint16_t wait_scan_window(void)
+{
+    static bool armed = true;       /* the scan has left the window since the last frame */
+    uint16_t line = 0;
+
+    for (;;) {
+        if (co5300_read_scanline(&line) != ESP_OK) {
+            /* No scan position: fall back to plain 60 Hz pacing */
+            vTaskDelay(pdMS_TO_TICKS(16));
+            return 0;
+        }
+        if (line + 1 > s_scan_lines) {
+            s_scan_lines = line + 1;
+        }
+        const bool in_window = line >= SCAN_START && line < SCAN_START_END;
+        if (in_window && armed) {
+            armed = false;
+            return line;
+        }
+        if (!in_window) {
+            armed = true;
+        }
+        const int64_t line_us = 1000000 / 60 / s_scan_lines;
+        const int lines_to_go = in_window ? SCAN_START_END - line : (SCAN_START - line + s_scan_lines) % s_scan_lines;
+        const int64_t wait_us = lines_to_go * line_us;
+        /* Sleep most of the way (1 ms ticks), then poll: the window is ~3 ms wide */
+        vTaskDelay(wait_us > 2000 ? pdMS_TO_TICKS((wait_us - 1000) / 1000) : 1);
+    }
+}
+
+/* The scan is still in the start window (true when the scan position cannot be read) */
+static bool scan_in_window(void)
+{
+    uint16_t line;
+    return co5300_read_scanline(&line) != ESP_OK || (line >= SCAN_START && line < SCAN_START_END);
+}
+
+/* ---- two-core rendering: core 1 draws the left half of each band, core 0 the right ---- */
+
+static TaskHandle_t s_helper;
+static SemaphoreHandle_t s_helper_done;
+static band_t s_helper_band;
+
+static void helper_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        scene_render(&s_helper_band);
+        xSemaphoreGive(s_helper_done);
+    }
+}
+
+static void render_band(uint16_t *buf, int y0, int rows)
+{
+    s_helper_band = (band_t){ buf, y0, rows, W / 2, W };
+    xTaskNotifyGive(s_helper);
+    const band_t left = { buf, y0, rows, 0, W / 2 };
+    scene_render(&left);
+    xSemaphoreTake(s_helper_done, portMAX_DELAY);
+}
+
+/* ---- snapshots (app transitions and switcher cards) ---- */
+
+static uint16_t *s_snap_band;
+
+/* Average of four panel-order RGB565 pixels */
+static inline uint16_t avg4(uint16_t a, uint16_t b, uint16_t c, uint16_t d)
+{
+#define SPREAD(p) ({ uint32_t v_ = (uint16_t)((p) >> 8 | (p) << 8); (v_ | v_ << 16) & 0x07E0F81F; })
+    const uint32_t m = ((SPREAD(a) + SPREAD(b) + SPREAD(c) + SPREAD(d)) >> 2) & 0x07E0F81F;
+#undef SPREAD
+    const uint16_t px = (uint16_t)(m | m >> 16);
+    return (uint16_t)(px >> 8 | px << 8);
+}
+
+void frame_snapshot(uint16_t *full, uint16_t *half)
+{
+    for (int y0 = 0; y0 < H; y0 += SNAP_BAND) {
+        render_band(s_snap_band, y0, SNAP_BAND);
+        if (full) {
+            memcpy(full + (size_t)y0 * W, s_snap_band, (size_t)W * SNAP_BAND * 2);
+        }
+        if (!half) {
+            continue;
+        }
+        for (int r = 0; r < SNAP_BAND; r += 2) {
+            const uint16_t *r0 = s_snap_band + (size_t)r * W, *r1 = r0 + W;
+            uint16_t *out = half + (size_t)((y0 + r) / 2) * (W / 2);
+            for (int x = 0; x < W; x += 2) {
+                out[x / 2] = avg4(r0[x], r0[x + 1], r1[x], r1[x + 1]);
+            }
+        }
+    }
+}
+
+float frame_fps(void)
+{
+    return s_fps;
+}
+
+uint32_t frame_drawn(void)
+{
+    return s_frames_drawn;
+}
+
+/* ---- frame loop ---- */
+
+static void ui_task(void *arg)
+{
+    (void)arg;
+    const int band = co5300_band_rows();
+    int64_t win_start = esp_timer_get_time(), prev_t0 = win_start, next_tick = win_start + 1000000;
+    uint32_t win_ticks = 0, win_drawn = 0, win_missed = 0, win_late = 0;
+    int64_t win_rows = 0, win_busy_us = 0, win_max_us = 0, win_acquire_us = 0, win_render_us = 0,
+            win_submit_us = 0, win_drain_us = 0;
+    uint16_t scanline = 0;
+
+    for (;;) {
+        scanline = wait_scan_window();
+        const int64_t t0 = esp_timer_get_time();
+        /* Animation step: time between frame starts, capped so a stall does not jump the springs */
+        const float dt = (t0 - prev_t0) > 50000 ? 0.05f : (float)(t0 - prev_t0) / 1e6f;
+        if (t0 - prev_t0 > 25000) {
+            win_missed += (uint32_t)((t0 - prev_t0 + 8333) / 16667) - 1;
+        }
+        prev_t0 = t0;
+
+        if (t0 >= next_tick) {
+            next_tick += 1000000;
+            const os_event_t tick = { .id = OS_EVT_TIME_TICK, .value = (int32_t)(t0 / 1000000) };
+            os_publish(&tick);
+        }
+        shell_frame(dt);
+
+        damage_t dmg = { 0, 0 };
+        scene_prepare(&dmg);
+        /* Windows start on an even row and span an even number of rows */
+        dmg.y0 &= ~1;
+        dmg.y1 = (dmg.y1 + 1) & ~1;
+        /* Slow callbacks may have let the scan leave the window: then this frame goes out on the
+         * next pass (a skipped pass, not a tear) */
+        while (dmg.y1 > dmg.y0 && !scan_in_window()) {
+            win_late++;
+            scanline = wait_scan_window();
+        }
+
+        for (int y = dmg.y0; y < dmg.y1; y += band) {
+            const int h = y + band > dmg.y1 ? dmg.y1 - y : band;
+            const int64_t a = esp_timer_get_time();
+            uint16_t *buf = co5300_band_acquire();
+            const int64_t b = esp_timer_get_time();
+            render_band(buf, y, h);
+            const int64_t c = esp_timer_get_time();
+            co5300_band_submit(buf, 0, y, W, h);
+            win_acquire_us += b - a;
+            win_render_us += c - b;
+            win_submit_us += esp_timer_get_time() - c;
+        }
+        const int64_t drain0 = esp_timer_get_time();
+        co5300_wait_idle();
+        const int64_t t1 = esp_timer_get_time();
+        /* The gap before the next pass: flash writes stall both cores, so they go here */
+        settings_flush();
+
+        win_ticks++;
+        if (dmg.y1 > dmg.y0) {
+            s_frames_drawn++;
+            win_drawn++;
+            win_rows += dmg.y1 - dmg.y0;
+            win_drain_us += t1 - drain0;
+            win_busy_us += t1 - t0;
+            win_max_us = t1 - t0 > win_max_us ? t1 - t0 : win_max_us;
+        }
+        if (t1 - win_start >= 1000000) {
+            s_fps = (float)win_ticks * 1e6f / (float)(t1 - win_start);
+            const double n = win_drawn ? win_drawn : 1;
+            cst9220_sample_t cur = { 0 };
+            cst9220_get_latest(&cur);
+            char shell[160];
+            shell_stats(shell, sizeof(shell));
+            /* One line per second, parsed by tools/emu_smoke.py */
+            printf("STATS fps=%.2f frame_ms=%.2f scanline=%u touches=%lu down=%d x=%d y=%d"
+                   " acquire_ms=%.2f render_ms=%.2f submit_ms=%.2f drain_ms=%.2f max_frame_ms=%.2f"
+                   " drawn=%lu rows=%.0f missed=%lu late=%lu %s\n",
+                   (double)s_fps, win_busy_us / 1000.0 / n, scanline, (unsigned long)cst9220_report_count(),
+                   cur.down ? 1 : 0, cur.x, cur.y, win_acquire_us / 1000.0 / n, win_render_us / 1000.0 / n,
+                   win_submit_us / 1000.0 / n, win_drain_us / 1000.0 / n, win_max_us / 1000.0,
+                   (unsigned long)win_drawn, win_rows / n, (unsigned long)win_missed, (unsigned long)win_late, shell);
+            fflush(stdout);
+            win_start = t1;
+            win_ticks = win_drawn = win_missed = win_late = 0;
+            win_rows = win_busy_us = win_max_us = 0;
+            win_acquire_us = win_render_us = win_submit_us = win_drain_us = 0;
+        }
+    }
+}
+
+esp_err_t frame_start(void)
+{
+    s_snap_band = heap_caps_malloc((size_t)W * SNAP_BAND * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    s_helper_done = xSemaphoreCreateBinary();
+    ESP_RETURN_ON_FALSE(s_snap_band && s_helper_done, ESP_ERR_NO_MEM, TAG, "frame buffers");
+    ESP_RETURN_ON_FALSE(xTaskCreatePinnedToCore(helper_task, "ui2", UI_STACK, NULL, UI_PRIO, &s_helper,
+                                                HELPER_CORE) == pdPASS &&
+                        xTaskCreatePinnedToCore(ui_task, "ui", UI_STACK, NULL, UI_PRIO, NULL, UI_CORE) == pdPASS,
+                        ESP_ERR_NO_MEM, TAG, "ui tasks");
+    return ESP_OK;
+}
