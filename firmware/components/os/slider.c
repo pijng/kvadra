@@ -168,7 +168,7 @@ bool slider_grab(int x, int y, bool system_only)
         const bool in = sl->tall ? x >= ox && x < ox + sl->w && y >= oy && y < oy + sl->h
                                  : x >= ox - KNOB / 2 && x < ox + sl->w + KNOB / 2 && y >= oy - TOUCH_H / 2 &&
                                        y < oy + TOUCH_H / 2;
-        if (in) {
+        if (in && scene_reachable(sl->node, x, y)) {
             s_active = sl;
             sl->grab_pos = sl->pos;
             return true;
@@ -202,4 +202,16 @@ void slider_release(bool tap, int x)
         set_pos(sl, (float)(x - ox - KNOB / 2) / (float)(sl->w - KNOB));
     }
     s_active = NULL;
+}
+
+void slider_forget(const os_node_t *node)
+{
+    for (int i = 0; i < MAX_SLIDERS; i++) {
+        if (s_sliders[i].node == node) {
+            if (s_active == &s_sliders[i]) {
+                s_active = NULL;
+            }
+            s_sliders[i] = (slider_t){ 0 };
+        }
+    }
 }

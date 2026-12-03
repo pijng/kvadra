@@ -101,7 +101,7 @@ bool pager_grab(int x, int y)
             continue;
         }
         scene_origin(p->node, &ox, &oy);
-        if (y >= oy && y < oy + p->h && x >= 0 && x < W) {
+        if (y >= oy && y < oy + p->h && x >= 0 && x < W && scene_reachable(p->node, x, y)) {
             s_active = p;
             p->dragging = true;
             p->grab_pos = p->pos.x;
@@ -167,4 +167,16 @@ int pager_first_page(void)
         }
     }
     return -1;
+}
+
+void pager_forget(const os_node_t *node)
+{
+    for (int i = 0; i < MAX_PAGERS; i++) {
+        if (s_pagers[i].node == node) {
+            if (s_active == &s_pagers[i]) {
+                s_active = NULL;
+            }
+            s_pagers[i] = (pager_t){ 0 };
+        }
+    }
 }

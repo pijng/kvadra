@@ -2,7 +2,8 @@
  * Shell: the system UI around the apps and the gestures that drive it (iOS-like).
  *
  * Layers, bottom to top: wallpaper, apps (the home app and every running app; only the front
- * one is shown), status bar, home indicator, app switcher, scrim, quick settings shade.
+ * one is shown), home indicator, app switcher, lock screen, Control Center, status bar, power
+ * menu and the sleep cover (lock.c).
  *
  * Gestures:
  *   - pull from the top edge: quick settings shade (tap below or swipe up closes it);
@@ -26,6 +27,7 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "os_internal.h"
+#include "os_system.h"
 
 static const char *TAG = "os.shell";
 
@@ -82,7 +84,7 @@ static const char *TAG = "os.shell";
 
 typedef enum {
     STROKE_NONE, STROKE_SHADE, STROKE_BELOW_SHADE, STROKE_BACK, STROKE_HOME, STROKE_SWITCHER, STROKE_APP,
-    STROKE_PAGER, STROKE_SLIDER, STROKE_SCROLL,
+    STROKE_PAGER, STROKE_SLIDER, STROKE_SCROLL, STROKE_LOCK, STROKE_MENU, STROKE_WAKE,
 } stroke_kind_t;
 
 typedef struct {
@@ -157,6 +159,8 @@ static struct {
     stroke_kind_t stroke;
     bool down, moved, pulling;
     bool no_tap;                /* the touch only stopped a coasting scroll */
+    bool back_live;             /* the app follows the back swipe */
+    bool back_tried;            /* the back gesture was offered to the app this stroke */
     const os_app_t *pull_from;  /* app the home pull started in, NULL: home screen */
     int axis;                   /* 0 undecided, 1 horizontal, 2 vertical */
     int x0, y0;
@@ -165,6 +169,18 @@ static struct {
 } s;
 
 /* ---- apps ---- */
+
+esp_err_t os_app_register(const os_app_t *app)
+{
+    ESP_RETURN_ON_FALSE(app && app->id && app->create, ESP_ERR_INVALID_ARG, TAG, "app");
+    ESP_RETURN_ON_FALSE(!s.built, ESP_ERR_INVALID_STATE, TAG, "apps register before the home screen is built");
+    ESP_RETURN_ON_FALSE(s.napps < MAX_APPS, ESP_ERR_NO_MEM, TAG, "too many apps");
+    for (size_t i = 0; i < s.napps; i++) {
+        ESP_RETURN_ON_FALSE(strcmp(s.apps[i]->id, app->id), ESP_ERR_INVALID_STATE, TAG, "app %s exists", app->id);
+    }
+    s.apps[s.napps++] = app;
+    return ESP_OK;
+}
 
 size_t os_app_list(const os_app_t **out, size_t max)
 {
@@ -729,6 +745,21 @@ static void switcher_close(void)
 
 static void card_close_finish(void);
 
+void shell_on_lock(void)
+{
+    tr_finish();
+    s.open = (spring_t){ 0 };
+    if (s.sw_shown) {
+        switcher_hide_now();
+    }
+    if (s.back_live && s.fg) {
+        s.fg->app->back_gesture(OS_BACK_CANCEL, 0);
+    }
+    s.back_live = false;
+    s.stroke = STROKE_NONE;
+    s.down = false;
+}
+
 static void switcher_hide_now(void)
 {
     card_close_finish();
@@ -772,6 +803,11 @@ static void card_close_finish(void)
     s.card_closing_gap_from = c;
     s.gap = (spring_t){ CARD_STEP, 0, 0 };
     s.card_y = (spring_t){ 0 };
+    if (s.ncards == 0 && s.sw_open) {
+        /* The last app is gone: nothing to switch to, the switcher closes to the home screen */
+        os_node_set_visible(s.sw_empty, false);
+        switcher_close();
+    }
 }
 
 static void switcher_step(float dt)
@@ -864,12 +900,19 @@ static void stroke_start(const cst9220_sample_t *p)
     s.no_tap = false;
     s.pulling = false;
     s.axis = 0;
+    s.back_live = false;
+    s.back_tried = false;
     s.x0 = p->x;
     s.y0 = p->y;
     s.t0 = p->t_us;
     s.open0 = s.open.x;
     s.scroll0 = s.scroll.x;
-    if (s.open.x >= 1.0f) {
+    if (lock_sleeping()) {
+        s.stroke = STROKE_WAKE;     /* a tap wakes the screen; nothing else gets the touch */
+    } else if (lock_menu_open()) {
+        s.stroke = STROKE_MENU;
+        lock_menu_touch(p->x, p->y);
+    } else if (s.open.x >= 1.0f) {
         /* Open Control Center: its sliders follow the finger at once, anything else on it drags
          * the shade (a tap on empty glass closes it, see stroke_end) */
         s.stroke = p->y >= (int)s.open.x ? STROKE_BELOW_SHADE
@@ -878,6 +921,8 @@ static void stroke_start(const cst9220_sample_t *p)
         s.stroke = p->y >= H - HOME_ZONE ? STROKE_HOME : STROKE_SWITCHER;
     } else if (p->y < EDGE_ZONE) {
         s.stroke = STROKE_SHADE;
+    } else if (lock_covers()) {
+        s.stroke = STROKE_LOCK;     /* swipe up anywhere unlocks */
     } else if (p->y >= H - HOME_ZONE) {
         s.stroke = STROKE_HOME;
     } else if (p->x < BACK_EDGE && s.fg) {
@@ -895,6 +940,9 @@ static void stroke_move(const cst9220_sample_t *p)
     const int dx = p->x - s.x0, dy = p->y - s.y0;
     if (s.stroke == STROKE_SLIDER) {
         slider_drag(dx, dy);
+    }
+    if (s.stroke == STROKE_MENU) {
+        lock_menu_drag(dx);     /* the knob follows from the first pixel */
     }
     if (!s.moved) {
         if (abs(dx) <= TOUCH_SLOP && abs(dy) <= TOUCH_SLOP) {
@@ -943,6 +991,18 @@ static void stroke_move(const cst9220_sample_t *p)
     case STROKE_PAGER:
         pager_drag(dx);
         break;
+    case STROKE_BACK:
+        if (!s.back_tried) {
+            s.back_tried = true;
+            s.back_live = s.fg && s.fg->app->back_gesture && s.fg->app->back_gesture(OS_BACK_BEGIN, 0);
+        }
+        if (s.back_live && s.fg) {
+            s.fg->app->back_gesture(OS_BACK_MOVE, dx < 0 ? 0 : dx);
+        }
+        break;
+    case STROKE_LOCK:
+        lock_drag(dy);
+        break;
     case STROKE_SCROLL:
         /* Counted from where the slop ended, so the content does not jump */
         scroll_drag(dy > 0 ? dy - TOUCH_SLOP : dy + TOUCH_SLOP);
@@ -986,6 +1046,19 @@ static void stroke_end(const cst9220_sample_t *hist, int i)
     stroke_velocity(hist, i, &vx, &vy);
 
     switch (s.stroke) {
+    case STROKE_WAKE:
+        if (tap) {
+            lock_tap_wake();
+        }
+        break;
+    case STROKE_MENU:
+        lock_menu_release(tap, s.x0, s.y0);
+        break;
+    case STROKE_LOCK:
+        if (s.moved) {
+            lock_release(p->y - s.y0, vy);
+        }
+        break;
     case STROKE_SHADE:
         if (s.moved) {
             s.open.target = vy > FLING_PX_S ? SHADE_H : vy < -FLING_PX_S ? 0 : s.open.x > SHADE_H / 2 ? SHADE_H : 0;
@@ -1009,8 +1082,14 @@ static void stroke_end(const cst9220_sample_t *hist, int i)
         }
         break;
     case STROKE_BACK:
-        if (dx > BACK_DISTANCE) {
-            os_app_home();
+        if (s.back_live) {
+            if (s.fg) {
+                const bool commit = dx > W / 3 || (vx > FLING_PX_S && dx > 0);
+                s.fg->app->back_gesture(commit ? OS_BACK_COMMIT : OS_BACK_CANCEL, dx < 0 ? 0 : dx);
+            }
+            s.back_live = false;
+        } else if (dx > BACK_DISTANCE) {
+            os_app_home();      /* at the app's first screen: home */
         }
         break;
     case STROKE_APP:
@@ -1101,6 +1180,7 @@ static void input_update(void)
         if (splash_active()) {
             continue;   /* no touches during the boot splash */
         }
+        lock_activity();
         if (hist[i].down) {
             if (!s.down) {
                 stroke_start(&hist[i]);
@@ -1129,8 +1209,7 @@ static void events_update(void)
                 cc_button_update(&s.mic_btn, e.value);
                 bar_layout();
             } else if (!strcmp(e.key, OS_SETTING_BRIGHTNESS)) {
-                co5300_set_brightness((uint8_t)e.value);
-                os_slider_set(s.bright, e.value);
+                os_slider_set(s.bright, e.value);     /* the panel follows in lock_frame */
             } else if (!strcmp(e.key, OS_SETTING_VOLUME)) {
                 os_slider_set(s.volume, e.value);
             }
@@ -1221,6 +1300,7 @@ void shell_frame(float dt)
     if (!s.built) {
         return;
     }
+    lock_key(power_take_key());
     input_update();
     events_update();
     apply_app_requests();
@@ -1230,9 +1310,13 @@ void shell_frame(float dt)
     }
     shade_place();
     pager_step(dt);
+    anim_step(dt);
     scroll_step(dt);
     tr_step(dt);
     switcher_step(dt);
+    lock_frame(dt);
+    /* The lock screen has its own big clock: the status bar time gives way to it */
+    os_node_set_opacity(s.time, (uint8_t)lroundf(255.0f * (1.0f - lock_cover_amount())));
 }
 
 void shell_stats(char *buf, size_t len)
@@ -1245,6 +1329,11 @@ void shell_stats(char *buf, size_t len)
              (long)os_setting_get(OS_SETTING_MIC, 1), (long)os_setting_get(OS_SETTING_VOLUME, OS_VOLUME_DEFAULT),
              os_app_foreground()->id, s.nrun, s.sw_open ? 1 : 0, s.ncards, pager_first_page(), percent,
              (long)os_setting_get(OS_SETTING_BRIGHTNESS, OS_BRIGHTNESS_DEFAULT));
+    const size_t n = strlen(buf);
+    if (n + 1 < len) {
+        buf[n] = ' ';
+        lock_stats(buf + n + 1, len - n - 1);
+    }
 }
 
 /* ---- status ---- */
@@ -1286,8 +1375,10 @@ static void shell_build(void)
     s.tr_node = scene_image(base, 0, 0, W, H, W, H, s.full);
     os_node_set_visible(s.tr_node, false);
     s.tr_card = -1;
+    lock_create_screen(base);
     shade_create(base);
-    bar_create(base);   /* over everything: the status bar stays visible on Control Center */
+    bar_create(base);   /* the status bar stays visible on the lock screen and Control Center */
+    lock_create_top(base);
     s.built = true;
     ESP_LOGI(TAG, OS_NAME " %s started: %u apps, home %s, API v%d", esp_app_get_description()->version,
              (unsigned)s.napps, s.home->id, OS_API_VERSION);
@@ -1318,6 +1409,9 @@ esp_err_t os_start(const os_config_t *config)
     if (storage_init() != ESP_OK) {
         ESP_LOGW(TAG, "running without app storage");
     }
+    if (config->storage_ready) {
+        config->storage_ready();    /* installed apps register here (os_app_register) */
+    }
     clock_init();
     ESP_RETURN_ON_ERROR(wallpaper_init(), TAG, "wallpaper");
     power_start();
@@ -1325,4 +1419,9 @@ esp_err_t os_start(const os_config_t *config)
     ESP_RETURN_ON_FALSE(s.full, ESP_ERR_NO_MEM, TAG, "transition picture");
     __atomic_store_n(&s.services_ready, true, __ATOMIC_RELEASE);
     return ESP_OK;
+}
+
+void os_log(const char *text)
+{
+    ESP_LOGI("app", "%s", text);
 }

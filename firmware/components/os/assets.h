@@ -28,3 +28,4 @@ typedef struct {
 
 extern const asset_font_t asset_fonts[OS_FONT_COUNT];
 extern const asset_icon_t asset_icons[OS_ICON_COUNT];
+extern const char *const asset_icon_names[OS_ICON_COUNT];

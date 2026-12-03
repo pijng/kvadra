@@ -2,7 +2,8 @@
  * X-Powers AXP2101 PMU: 256-byte register file with an auto-incrementing
  * 8-bit register pointer. Reports a battery-powered board with VBUS present
  * and the battery at 80 %. IRQ status registers 0x48..0x4A are
- * write-1-to-clear; the PMU IRQ line is not wired on this board.
+ * write-1-to-clear; the PMU IRQ line is not wired on this board. Setting bit 0 of
+ * COMMON_CFG (0x10) powers the board off: the emulator shuts down.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -11,6 +12,7 @@
 #include "qemu/module.h"
 #include "hw/i2c/i2c.h"
 #include "migration/vmstate.h"
+#include "sysemu/runstate.h"
 #include "hw/amoled216/i2c_devices.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(Axp2101State, AXP2101)
@@ -18,6 +20,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(Axp2101State, AXP2101)
 #define AXP2101_STATUS1         0x00
 #define AXP2101_STATUS2         0x01
 #define AXP2101_CHIP_ID         0x03
+#define AXP2101_COMMON_CFG      0x10
+#define AXP2101_COMMON_PWROFF   BIT(0)
 #define AXP2101_ADC_VBAT_H      0x34
 #define AXP2101_ADC_TS_H        0x36
 #define AXP2101_ADC_VBUS_H      0x38
@@ -95,6 +99,12 @@ static int axp2101_send(I2CSlave *i2c, uint8_t data)
     switch (s->ptr) {
     case AXP2101_INTSTS1 ... AXP2101_INTSTS3:
         s->regs[s->ptr] &= ~data;
+        break;
+    case AXP2101_COMMON_CFG:
+        s->regs[s->ptr] = data & ~AXP2101_COMMON_PWROFF;
+        if (data & AXP2101_COMMON_PWROFF) {
+            qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
+        }
         break;
     default:
         if (!axp2101_reg_read_only(s->ptr)) {

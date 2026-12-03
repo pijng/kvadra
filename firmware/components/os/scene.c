@@ -14,6 +14,7 @@
 #include "esp_cpu.h"
 #include "esp_heap_caps.h"
 #include "os_internal.h"
+#include "os_system.h"
 
 #define W OS_SCREEN_W
 #define H OS_SCREEN_H
@@ -27,6 +28,7 @@ typedef struct {
 struct os_node {
     uint8_t kind;
     bool visible;
+    bool watched;               /* os_node_watch: report when freed */
     bool dirty;
     uint8_t opacity;
     uint8_t font;               /* text */
@@ -215,13 +217,20 @@ void scene_box(const os_node_t *n, int *x, int *y, int *w, int *h)
     *h = n->box.y1 - n->box.y0;
 }
 
-void os_node_set_pos(os_node_t *n, int x, int y)
+/* Set the parent-relative position without cancelling a running animation (anim_step uses it) */
+void scene_set_pos_raw(os_node_t *n, int x, int y)
 {
     if (n->x != x || n->y != y) {
         n->x = x;
         n->y = y;
         n->dirty = true;
     }
+}
+
+void os_node_set_pos(os_node_t *n, int x, int y)
+{
+    anim_forget(n);     /* an explicit position wins over a running animation */
+    scene_set_pos_raw(n, x, y);
 }
 
 void os_node_set_size(os_node_t *n, int w, int h)
@@ -270,6 +279,12 @@ void os_node_set_opacity(os_node_t *n, uint8_t opacity)
     }
 }
 
+void scene_pos(const os_node_t *n, int *x, int *y)
+{
+    *x = n->x;
+    *y = n->y;
+}
+
 void scene_origin(const os_node_t *n, int *x, int *y)
 {
     *x = n->ax;
@@ -297,8 +312,29 @@ bool scene_contains_clip(const os_node_t *n, int x, int y)
     return n->shown && x >= n->clip.x0 && x < n->clip.x1 && y >= n->clip.y0 && y < n->clip.y1;
 }
 
+static void (*s_freed_cb)(os_node_t *node);
+
+void os_set_node_freed_cb(void (*cb)(os_node_t *node))
+{
+    s_freed_cb = cb;
+}
+
+void os_node_watch(os_node_t *n)
+{
+    n->watched = true;
+}
+
 static void free_subtree(os_node_t *n)
 {
+    if (n->watched && s_freed_cb) {
+        s_freed_cb(n);
+    }
+    if (n->kind == NODE_GROUP) {
+        pager_forget(n);
+        slider_forget(n);
+        scroll_forget(n);
+    }
+    anim_forget(n);
     for (os_node_t *c = n->first; c;) {
         os_node_t *next = c->next;
         free_subtree(c);
@@ -988,9 +1024,46 @@ os_node_t *scene_hit(os_node_t *within, int x, int y)
     return hit(within ? within : &s_root, x, y);
 }
 
+/* Reachability of `want` at (x, y) in reverse paint order: 1 it is reached, 0 something else is
+ * drawn over it, -1 neither */
+static int reach(const os_node_t *n, const os_node_t *want, int x, int y)
+{
+    if (!n->shown) {
+        return -1;
+    }
+    if (n == want) {
+        return 1;
+    }
+    for (const os_node_t *c = n->last; c; c = c->prev) {
+        const int r = reach(c, want, x, y);
+        if (r >= 0) {
+            return r;
+        }
+    }
+    if (n->kind != NODE_GROUP && x >= n->vis.x0 && x < n->vis.x1 && y >= n->vis.y0 && y < n->vis.y1) {
+        return 0;
+    }
+    return -1;
+}
+
+bool scene_reachable(const os_node_t *widget, int x, int y)
+{
+    return reach(&s_root, widget, x, y) != 0;
+}
+
 void scene_tap(os_node_t *n)
 {
     if (n && n->tap) {
         n->tap(n, n->tap_ctx);
     }
+}
+
+os_icon_t os_icon_by_name(const char *name)
+{
+    for (int i = 0; i < OS_ICON_COUNT; i++) {
+        if (!strcmp(asset_icon_names[i], name)) {
+            return (os_icon_t)i;
+        }
+    }
+    return OS_ICON_COUNT;
 }

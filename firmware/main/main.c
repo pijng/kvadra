@@ -8,6 +8,7 @@
 #include "cst9220.h"
 #include "esp_log.h"
 #include "os.h"
+#include "wasm_apps.h"
 
 static const char *TAG = "main";
 
@@ -31,7 +32,12 @@ void app_main(void)
     fflush(stdout);
 
     static const os_app_t *const apps[] = { &app_launcher, &app_settings, &app_system };
-    const os_config_t os = { .apps = apps, .napps = sizeof(apps) / sizeof(apps[0]), .home = "launcher" };
+    const os_config_t os = {
+        .apps = apps,
+        .napps = sizeof(apps) / sizeof(apps[0]),
+        .home = "launcher",
+        .storage_ready = wasm_apps_load,    /* installed (WASM) apps from /storage/apps */
+    };
     if (os_start(&os) != ESP_OK) {
         ESP_LOGE(TAG, "system start failed");
         abort();

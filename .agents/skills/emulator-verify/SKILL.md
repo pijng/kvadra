@@ -56,8 +56,8 @@ Then `read /tmp/amoled216-capture/sheet.png` (contact sheet) or single `NN_name.
 ## Control socket (`help` lists all)
 
 `touch down|move X Y`, `touch up`, `tap X Y [MS]`, `swipe X0 Y0 X1 Y1 MS`,
-`key pwr|pwr-long|boot-down|boot-up`, `shot PATH.ppm`, `stats`, `scale K`, `window N`.
-Gestures emit `event gesture-done`. `stats` → panel model counters incl. `torn`, `brightness`,
+`key pwr|pwr-long|boot-down|boot-up` (PWR short: sleep/wake, long: power menu; the power off capsule ends QEMU via AXP2101 0x10 bit 0), `shot PATH.ppm`, `stats`, `scale K`, `window N`.
+Gestures emit `event gesture-done` 40 ms (virtual) after the lift, so back-to-back taps stay two strokes (the touch controller reports at its own rate). `stats` → panel model counters incl. `torn`, `brightness`,
 `vtime_ms` (guest time).
 
 ## STATS line (firmware console, once per guest second)
@@ -82,4 +82,9 @@ Parse with `emu_smoke.stats_fields(line)`; match whole lines with `emu_smoke.STA
 - Emulator timing ≠ hardware (no PSRAM/cache model). Treat < 14 ms frames as "probably OK",
   15–16.6 ms as a risk to re-check on the board, and say so in the report.
 - One `missed=1` at an app transition = the snapshot frame (known, ~30 ms, no tear).
+- Tests start from a fresh image: NVS erased, /storage restored from `firmware/build/storage.bin`
+  (installed WASM apps), so runs do not depend on earlier interactive sessions.
+- A torn pass prints `co5300: torn pass at N ms: rows written behind the scan (e.g. A) and ahead
+  of it (e.g. B)` to `qemu.log` (virtual ms ≈ firmware log time): match it to the STATS second
+  and the step. Four torn passes at ~2.0–2.6 s are the boot splash (counted before `torn0`).
 - Report what was exercised: smoke PASS line, worst frame, torn count, screenshots viewed.

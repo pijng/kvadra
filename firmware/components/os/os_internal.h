@@ -26,6 +26,11 @@ void clock_init(void);
 void power_start(void);
 /* Last known state; percent -1 when unknown */
 void power_get(int *percent, bool *charging);
+typedef enum { POWER_KEY_NONE, POWER_KEY_SHORT, POWER_KEY_LONG } power_key_t;
+/* The last PWR key press since the previous call (long wins) */
+power_key_t power_take_key(void);
+/* Cut the power (the PMU turns everything off; PWR turns it back on) */
+void power_off(void);
 
 /* ---- wallpaper ---- */
 
@@ -42,6 +47,8 @@ esp_err_t wallpaper_init(void);
 const uint16_t *wallpaper_level(int k);
 /* The glass lightened: platters (modules, buttons) on the glass */
 const uint16_t *wallpaper_raised(void);
+/* The wallpaper darkened by 30%: the lock screen */
+const uint16_t *wallpaper_dimmed(void);
 
 /* ---- scene ---- */
 
@@ -78,11 +85,24 @@ void scene_prepare_keep(void);
 void scene_render(const band_t *band);
 /* Topmost node with a tap handler under (x, y) inside `within` (NULL: whole tree) */
 os_node_t *scene_hit(os_node_t *within, int x, int y);
+/* No other node is drawn over `widget` at (x, y): nothing outside its subtree that comes later in
+ * paint order (shown, non-group) contains the point */
+bool scene_reachable(const os_node_t *widget, int x, int y);
 void scene_tap(os_node_t *node);
 /* State from the last scene_prepare */
 bool scene_shown(const os_node_t *node);
 bool scene_contains(const os_node_t *node, int x, int y);
 void scene_origin(const os_node_t *node, int *x, int *y);
+/* Position relative to the parent, as set */
+void scene_pos(const os_node_t *node, int *x, int *y);
+/* Set the position without cancelling a running animation (the frame loop) */
+void scene_set_pos_raw(os_node_t *node, int x, int y);
+/* A node is being freed: widgets and animations bound to it let go */
+void anim_forget(const os_node_t *node);
+void pager_forget(const os_node_t *node);
+void slider_forget(const os_node_t *node);
+void scroll_forget(const os_node_t *node);
+void anim_step(float dt);
 /* (x, y) inside the region the node's children are clipped to (clipping groups) */
 bool scene_contains_clip(const os_node_t *node, int x, int y);
 /* Make a group cut its children to (0, 0, w, h) relative to it */
@@ -97,12 +117,18 @@ typedef struct {
 } spring_t;
 
 /* Critically damped spring towards target (semi-implicit Euler) with angular frequency omega
- * (settles in ~5 / omega s); snaps when settled */
+ * (settles in ~5 / omega s); snaps when settled. Integrated in substeps of at most 4 ms: the
+ * method is only stable for omega * step < 1, and a long frame (up to the 50 ms dt cap) would
+ * otherwise make a stiff spring overshoot more every frame and shake */
 static inline void spring_step_omega(spring_t *s, float dt, float omega)
 {
-    const float a = -omega * omega * (s->x - s->target) - 2.0f * omega * s->v;
-    s->v += a * dt;
-    s->x += s->v * dt;
+    const int n = 1 + (int)(dt * 250.0f);
+    const float h = dt / (float)n;
+    for (int i = 0; i < n; i++) {
+        const float a = -omega * omega * (s->x - s->target) - 2.0f * omega * s->v;
+        s->v += a * h;
+        s->x += s->v * h;
+    }
     if ((s->x - s->target) * (s->x - s->target) < 0.25f && s->v * s->v < 25.0f) {
         s->x = s->target;
         s->v = 0;
@@ -163,3 +189,24 @@ uint32_t frame_drawn(void);
 void shell_frame(float dt);
 /* Shell state for the STATS line: "key=value ..." */
 void shell_stats(char *buf, size_t len);
+/* The screen got locked (lock.c): close the shade and the switcher */
+void shell_on_lock(void);
+
+/* ---- lock screen, sleep, power menu (lock.c) ---- */
+
+void lock_create_screen(os_node_t *parent);    /* over the apps, under the shade */
+void lock_create_top(os_node_t *parent);       /* over everything: power menu, sleep cover */
+void lock_frame(float dt);
+void lock_key(power_key_t key);
+void lock_activity(void);                      /* any touch: restarts the auto-lock timer */
+void lock_tap_wake(void);
+bool lock_sleeping(void);
+bool lock_menu_open(void);
+bool lock_covers(void);                        /* the lock screen is up (touches go to it) */
+float lock_cover_amount(void);                 /* 1 lock screen in place .. 0 gone */
+void lock_drag(int dy);
+void lock_release(int dy, float vy);
+void lock_menu_touch(int x, int y);
+void lock_menu_drag(int dx);
+void lock_menu_release(bool tap, int x, int y);
+void lock_stats(char *buf, size_t len);

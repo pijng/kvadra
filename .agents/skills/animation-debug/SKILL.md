@@ -40,6 +40,7 @@ velocity) and `grep` the console log. Remove it before finishing (`grep -n print
 | Small jump at the very end | Two animations with different springs end at different times; a mode flag flips when the faster one ends | Tie flags to **state** (opening vs closing), not to "animation finished" |
 | Shimmer in the slow tail of a scale | Nearest sampling, size changes ±1 px per frame | Stiffer spring (ω 26) and snap at 97% |
 | Bounce at a scroll end on a slow scroll | Coasting hits the end and a spring takes over with the remaining speed | Brake to land exactly at the end below a speed threshold |
+| Shakes back and forth, worse and worse (only when frames are slow: real-time emulator, heavy screen) | Explicit Euler is unstable for ω·dt > 1; a stiff spring with a long frame overshoots more each step, which makes the next frame even longer | `spring_step_omega` substeps ≤ 4 ms — never integrate a spring in one big step yourself |
 | Something lingers then pops | Element excluded from the shared exit motion, or a fade that never reaches 0 | Same exit for all; end the animation once invisible |
 | State lost after leaving an app | Logic keeps running for hidden nodes (geometry of hidden nodes = empty) | Skip widgets whose node is not shown |
 | Piece of content left visible at an edge | Slide distance smaller than the distance to the edge | Compute the distance from the real position (incl. scroll) |

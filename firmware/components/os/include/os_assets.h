@@ -9,6 +9,7 @@ typedef enum {
     OS_FONT_HEADLINE,   /* 26 px, weight 600 */
     OS_FONT_TITLE,   /* 38 px, weight 700 */
     OS_FONT_LARGE,   /* 64 px, weight 600 */
+    OS_FONT_CLOCK,   /* 136 px, weight 600 */
     OS_FONT_COUNT
 } os_font_t;
 
@@ -30,7 +31,21 @@ typedef enum {
     OS_ICON_SPEAKER_SMALL,   /* 24x24 */
     OS_ICON_SPEAKER_LARGE,   /* 30x30 */
     OS_ICON_BACK,   /* 28x28 */
+    OS_ICON_ROW_WIFI,   /* 26x26 */
+    OS_ICON_ROW_BT,   /* 26x26 */
+    OS_ICON_ROW_DISPLAY,   /* 26x26 */
+    OS_ICON_ROW_SOUND,   /* 26x26 */
+    OS_ICON_ROW_LOCK,   /* 26x26 */
+    OS_ICON_ROW_INFO,   /* 26x26 */
+    OS_ICON_CHEVRON,   /* 22x22 */
+    OS_ICON_CHECK,   /* 26x26 */
+    OS_ICON_POWER,   /* 36x36 */
+    OS_ICON_RESTART,   /* 36x36 */
+    OS_ICON_CLOSE,   /* 32x32 */
+    OS_ICON_PLUS,   /* 36x36 */
+    OS_ICON_MINUS,   /* 36x36 */
     OS_ICON_GEAR,   /* 64x64 */
     OS_ICON_CHIP,   /* 64x64 */
+    OS_ICON_HASH,   /* 64x64 */
     OS_ICON_COUNT
 } os_icon_t;

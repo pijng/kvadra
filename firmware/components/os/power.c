@@ -1,4 +1,7 @@
-/* Battery monitor: AXP2101 fuel gauge and charger state, polled every few seconds. */
+/*
+ * AXP2101 PMU: battery (fuel gauge and charger state, every few seconds), the PWR key (its IRQ
+ * line is not wired: the IRQ status is polled every 50 ms) and power off.
+ */
 #include "board.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -6,22 +9,57 @@
 #include "os_internal.h"
 
 #define REG_STATUS2         0x01    /* [6:5] battery current direction: 01 = charging */
+#define REG_COMMON_CFG      0x10    /* bit 0: power off */
+#define REG_INTEN2          0x41
+#define REG_INTSTS2         0x49    /* write 1 to clear */
+#define PKEY_LONG           (1u << 2)
+#define PKEY_SHORT          (1u << 3)
 #define REG_BAT_PERCENT     0xA4
-#define POLL_MS             5000
+#define KEY_POLL_MS         50
+#define BATTERY_POLLS       (5000 / KEY_POLL_MS)
 
 static const char *TAG = "os.power";
 static i2c_master_dev_handle_t s_dev;
 static volatile int s_percent = -1;
 static volatile bool s_charging;
+static volatile uint32_t s_keys;            /* PKEY_* presses not yet taken */
+
+static bool reg_read(uint8_t reg, uint8_t *v)
+{
+    return i2c_master_transmit_receive(s_dev, &reg, 1, v, 1, 50) == ESP_OK;
+}
+
+static bool reg_write(uint8_t reg, uint8_t v)
+{
+    const uint8_t b[2] = { reg, v };
+    return i2c_master_transmit(s_dev, b, 2, 50) == ESP_OK;
+}
+
+static void poll_keys(void)
+{
+    uint8_t st;
+    if (reg_read(REG_INTSTS2, &st) && (st & (PKEY_LONG | PKEY_SHORT))) {
+        reg_write(REG_INTSTS2, st & (PKEY_LONG | PKEY_SHORT));
+        __atomic_or_fetch(&s_keys, st & (PKEY_LONG | PKEY_SHORT), __ATOMIC_RELAXED);
+    }
+}
 
 static void power_task(void *arg)
 {
     (void)arg;
-    for (;;) {
-        uint8_t reg = REG_BAT_PERCENT, pct = 0, st = 0;
-        if (i2c_master_transmit_receive(s_dev, &reg, 1, &pct, 1, 50) == ESP_OK) {
-            reg = REG_STATUS2;
-            if (i2c_master_transmit_receive(s_dev, &reg, 1, &st, 1, 50) == ESP_OK) {
+    uint8_t en;
+    if (reg_read(REG_INTEN2, &en)) {
+        reg_write(REG_INTEN2, en | PKEY_LONG | PKEY_SHORT);
+    }
+    for (int n = 0;; n++) {
+        poll_keys();
+        uint8_t pct = 0, st = 0;
+        if (n % BATTERY_POLLS) {
+            vTaskDelay(pdMS_TO_TICKS(KEY_POLL_MS));
+            continue;
+        }
+        if (reg_read(REG_BAT_PERCENT, &pct)) {
+            if (reg_read(REG_STATUS2, &st)) {
                 const int percent = pct > 100 ? 100 : pct;
                 const bool charging = ((st >> 5) & 3) == 1;
                 if (percent != s_percent || charging != s_charging) {
@@ -32,7 +70,7 @@ static void power_task(void *arg)
                 }
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(POLL_MS));
+        vTaskDelay(pdMS_TO_TICKS(KEY_POLL_MS));
     }
 }
 
@@ -53,4 +91,18 @@ void power_get(int *percent, bool *charging)
 {
     *percent = s_percent;
     *charging = s_charging;
+}
+
+power_key_t power_take_key(void)
+{
+    const uint32_t k = __atomic_exchange_n(&s_keys, 0, __ATOMIC_RELAXED);
+    return (k & PKEY_LONG) ? POWER_KEY_LONG : (k & PKEY_SHORT) ? POWER_KEY_SHORT : POWER_KEY_NONE;
+}
+
+void power_off(void)
+{
+    uint8_t v;
+    if (s_dev && reg_read(REG_COMMON_CFG, &v)) {
+        reg_write(REG_COMMON_CFG, v | 1);
+    }
 }

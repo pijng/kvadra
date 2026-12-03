@@ -107,6 +107,7 @@ struct Co5300State {
     bool write_behind;
     bool write_ahead;
     bool pass_torn;
+    uint32_t behind_y, ahead_y;     /* a row written behind / ahead of the scan (diagnostics) */
     uint64_t torn;
 
     /* scanner */
@@ -287,6 +288,9 @@ static void scan_advance(Co5300State *s)
         blit_pass(s);
         if (s->pass_torn) {
             s->torn++;
+            /* Where and when, to find the frame in the firmware log */
+            fprintf(stderr, "co5300: torn pass at %" PRId64 " ms: rows written behind the scan (e.g. %u) "
+                    "and ahead of it (e.g. %u)\n", now / 1000000, s->behind_y, s->ahead_y);
         }
         s->pass_torn = s->write_behind = s->write_ahead = false;
         const int64_t n = (now - s->frame_start_ns) / frame_ns;
@@ -334,8 +338,10 @@ static void store_pixel(Co5300State *s, uint32_t rgb)
         s->gram[y * W + x] = rgb;
         if (y < s->presented) {
             s->write_behind = true;
+            s->behind_y = y;
         } else {
             s->write_ahead = true;
+            s->ahead_y = y;
         }
         s->pass_torn |= s->write_behind && s->write_ahead;
         s->pixels_written++;

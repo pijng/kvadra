@@ -24,6 +24,8 @@
 static const char *TAG = "os.wallpaper";
 static uint16_t *s_levels[WALLPAPER_LEVELS + 1];   /* 0: sharp .. WALLPAPER_LEVELS: glass */
 static uint16_t *s_raised;                          /* glass lightened: platters on the glass */
+static uint16_t *s_dimmed;                          /* sharp, darkened: the lock screen */
+#define LOCK_DIM        0.30f
 
 typedef struct {
     float x, y, r;              /* source pixels */
@@ -80,7 +82,8 @@ esp_err_t wallpaper_init(void)
     float *sharp = heap_caps_malloc(n * 3 * sizeof(float), MALLOC_CAP_SPIRAM);
     float *tmp = heap_caps_malloc(n * sizeof(float), MALLOC_CAP_SPIRAM);
     s_raised = heap_caps_malloc(n * 2, MALLOC_CAP_SPIRAM);
-    bool ok = ch && sharp && tmp && s_raised;
+    s_dimmed = heap_caps_malloc(n * 2, MALLOC_CAP_SPIRAM);
+    bool ok = ch && sharp && tmp && s_raised && s_dimmed;
     for (int k = 0; k <= WALLPAPER_LEVELS && ok; k++) {
         s_levels[k] = heap_caps_malloc(n * 2, MALLOC_CAP_SPIRAM);
         ok = s_levels[k] != NULL;
@@ -112,6 +115,10 @@ esp_err_t wallpaper_init(void)
         }
     }
     memcpy(sharp, ch, n * 3 * sizeof(float));
+    for (size_t i = 0; i < n; i++) {
+        const float k = 1.0f - LOCK_DIM;
+        s_dimmed[i] = to_px(i, cr[i] * k, cg[i] * k, cb[i] * k);
+    }
     for (int c = 0; c < 3; c++) {
         for (int pass = 0; pass < 3; pass++) {
             box_blur(ch + c * n, tmp, BLUR_RADIUS);
@@ -149,4 +156,9 @@ const uint16_t *wallpaper_raised(void)
 const uint16_t *wallpaper_level(int k)
 {
     return s_levels[k < 0 ? 0 : k > WALLPAPER_LEVELS ? WALLPAPER_LEVELS : k];
+}
+
+const uint16_t *wallpaper_dimmed(void)
+{
+    return s_dimmed;
 }

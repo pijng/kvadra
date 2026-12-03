@@ -1,0 +1,27 @@
+dependencies:
+  espressif/wasm-micro-runtime:
+    component_hash: 6eaf298d45ea05967ca1d297f606613a7bc71cde61beca741fefbc7cfe721253
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.1'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    targets:
+    - esp32
+    - esp32s3
+    - esp32c3
+    - esp32c6
+    - esp32p4
+    - esp32c5
+    version: 2.4.0
+  idf:
+    source:
+      type: idf
+    version: 5.5.6
+direct_dependencies:
+- espressif/wasm-micro-runtime
+manifest_hash: 768007eecb2c213d0c46b67be24b05f350c9fe3297d033a30fc1875850ff071b
+target: esp32s3
+version: 2.0.0

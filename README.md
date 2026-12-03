@@ -22,14 +22,14 @@ git clone --depth 1 --branch v5.5.6 --recurse-submodules --shallow-submodules ht
 # 2. Эмулятор (первый раз ~2-3 мин). Нужны glib, pixman, sdl2, libgcrypt (brew / apt)
 emulator/build.sh
 
-# 3. Прошивка -> firmware/build/flash_image.bin
+# 3. Прошивка -> firmware/build/flash_image.bin (WASM-приложения из apps/ собирает zig: brew install zig)
 tools/build_firmware.sh
 
 # 4. Запуск с окном
 emulator/run.sh
 ```
 
-Тот же `flash_image.bin` шьётся на плату: `esptool.py --chip esp32s3 write_flash 0x0 firmware/build/flash_image.bin`.
+Тот же `flash_image.bin` шьётся на плату: `esptool.py --chip esp32s3 write_flash 0x0 firmware/build/flash_image.bin`. Первый запуск на железе — по чек-листу [`docs/BRINGUP.md`](docs/BRINGUP.md). Устанавливаемые приложения на WebAssembly — [`docs/WASM.md`](docs/WASM.md).
 
 ## Эмулятор
 

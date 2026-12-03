@@ -3,6 +3,9 @@
  * scene_prepare, then only the damaged rows are rendered in bands on two cores and sent by the
  * co5300 driver.
  */
+#include <pthread.h>
+
+#include "esp_pthread.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -26,6 +29,8 @@ static const char *TAG = "os.frame";
 #define HELPER_CORE         0
 #define UI_PRIO             5
 #define UI_STACK            8192
+/* The UI task also runs WASM apps (interpreter frames on top of the app callbacks) */
+#define UI_MAIN_STACK       16384
 #define SNAP_BAND           16
 
 /* Frame pacing by the panel scan (see wait_scan_window) */
@@ -227,7 +232,7 @@ static void ui_task(void *arg)
             const double n = win_drawn ? win_drawn : 1;
             cst9220_sample_t cur = { 0 };
             cst9220_get_latest(&cur);
-            char shell[224];
+            char shell[320];
             shell_stats(shell, sizeof(shell));
             /* One line per second, parsed by tools/emu_smoke.py */
             printf("STATS fps=%.2f frame_ms=%.2f scanline=%u touches=%lu down=%d x=%d y=%d"
@@ -246,14 +251,31 @@ static void ui_task(void *arg)
     }
 }
 
+static void *ui_thread(void *arg)
+{
+    ui_task(arg);
+    return NULL;
+}
+
 esp_err_t frame_start(void)
 {
     s_snap_band = heap_caps_malloc((size_t)W * SNAP_BAND * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     s_helper_done = xSemaphoreCreateBinary();
     ESP_RETURN_ON_FALSE(s_snap_band && s_helper_done, ESP_ERR_NO_MEM, TAG, "frame buffers");
     ESP_RETURN_ON_FALSE(xTaskCreatePinnedToCore(helper_task, "ui2", UI_STACK, NULL, UI_PRIO, &s_helper,
-                                                HELPER_CORE) == pdPASS &&
-                        xTaskCreatePinnedToCore(ui_task, "ui", UI_STACK, NULL, UI_PRIO, NULL, UI_CORE) == pdPASS,
-                        ESP_ERR_NO_MEM, TAG, "ui tasks");
+                                                HELPER_CORE) == pdPASS,
+                        ESP_ERR_NO_MEM, TAG, "ui helper task");
+    /* The UI task is a pthread: the WASM runtime (WAMR) asks for pthread_self() on it */
+    esp_pthread_cfg_t cfg = esp_pthread_get_default_config();
+    cfg.stack_size = UI_MAIN_STACK;
+    cfg.prio = UI_PRIO;
+    cfg.pin_to_core = UI_CORE;
+    cfg.thread_name = "ui";
+    ESP_RETURN_ON_ERROR(esp_pthread_set_cfg(&cfg), TAG, "ui thread config");
+    pthread_t ui;
+    ESP_RETURN_ON_FALSE(pthread_create(&ui, NULL, ui_thread, NULL) == 0, ESP_ERR_NO_MEM, TAG, "ui thread");
+    pthread_detach(ui);
+    const esp_pthread_cfg_t def = esp_pthread_get_default_config();
+    esp_pthread_set_cfg(&def);
     return ESP_OK;
 }

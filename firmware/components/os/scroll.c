@@ -128,7 +128,8 @@ bool scroll_touch(int x, int y)
     bool caught = false;
     for (int i = 0; i < MAX_SCROLLS; i++) {
         scroll_t *sc = &s_scrolls[i];
-        if (sc->node && scene_contains_clip(sc->node, x, y) && sc->mode == MODE_COAST) {
+        if (sc->node && scene_contains_clip(sc->node, x, y) && sc->mode == MODE_COAST &&
+            scene_reachable(sc->node, x, y)) {
             caught = fabsf(sc->vel) > CATCH_PX_S;
             sc->mode = MODE_IDLE;
             sc->vel = 0;
@@ -142,7 +143,8 @@ bool scroll_grab(int x, int y)
     /* The innermost (last created) scroll under the finger that can move */
     for (int i = MAX_SCROLLS - 1; i >= 0; i--) {
         scroll_t *sc = &s_scrolls[i];
-        if (sc->node && scene_shown(sc->node) && scene_contains_clip(sc->node, x, y) && sc->max_off > 0) {
+        if (sc->node && scene_shown(sc->node) && scene_contains_clip(sc->node, x, y) && sc->max_off > 0 &&
+            scene_reachable(sc->node, x, y)) {
             s_active = sc;
             sc->mode = MODE_DRAG;
             sc->vel = 0;
@@ -274,5 +276,17 @@ void scroll_step(float dt)
         }
         const float fade = sc->bar_t < BAR_HIDE_S ? 1.0f : fmaxf(0.0f, 1.0f - (sc->bar_t - BAR_HIDE_S) / 0.25f);
         os_node_set_opacity(sc->bar, sc->max_off > 0 ? (uint8_t)lroundf(200.0f * fade) : 0);
+    }
+}
+
+void scroll_forget(const os_node_t *node)
+{
+    for (int i = 0; i < MAX_SCROLLS; i++) {
+        if (s_scrolls[i].node == node) {
+            if (s_active == &s_scrolls[i]) {
+                s_active = NULL;
+            }
+            s_scrolls[i] = (scroll_t){ 0 };
+        }
     }
 }

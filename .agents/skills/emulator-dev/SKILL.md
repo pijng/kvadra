@@ -30,7 +30,10 @@ QEMU = Espressif fork pinned in `emulator/qemu.pin`, built into `emulator/build/
   `refresh-mhz`. Keys in the window: P/L power, B boot, 1–4 scale.
 - `co5300.c`: QSPI command parser, GRAM, scanner at 60 Hz (vblank 18 lines) driving `0x45`
   scan line and the `torn` counter, brightness, area-weighted resampling to the window
-  (`taps_init`), `co5300_set_window` for live resize, `co5300_save_ppm` for `shot`.
+  (`taps_init`), `co5300_set_window` for live resize, `co5300_save_ppm` for `shot`. Rows are
+  presented as the scan passes them (that is what `torn` measures), but copied to the window
+  only when a pass ends: the host window refreshes at its own times and would otherwise show a
+  seam between two frames that the real panel never shows to the eye.
 - `cst9220.c`: reports at the scan cadence (100 Hz), lift reported on the next scan.
 - `axp2101.c` (battery 80 %, charging), `pcf85063.c` RTC, `qmi8658.c`, `es_codecs.c`, `esp32s3_i2c.c`,
   `esp32s3_gpspi.c` (inline completion), `esp32s3_gpio_full.c`.

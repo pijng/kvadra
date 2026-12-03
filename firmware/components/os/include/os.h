@@ -97,6 +97,9 @@ void os_publish(const os_event_t *event);
 #define OS_SETTING_VOLUME       "volume"    /* 0..100, default OS_VOLUME_DEFAULT */
 #define OS_VOLUME_DEFAULT       60
 #define OS_SETTING_MIC          "mic"       /* 0/1: microphone allowed, default 1 */
+#define OS_SETTING_AUTOLOCK     "autolock"  /* seconds until the screen locks, 0 = never; default 60 */
+#define OS_AUTOLOCK_DEFAULT     60
+#define OS_SETTING_AOD          "aod"       /* 0/1: always-on display (clock on the locked screen), default 1 */
 
 int32_t os_setting_get(const char *key, int32_t def);
 /* Stores the value; publishes OS_EVT_SETTING_CHANGED when it changed */
@@ -163,6 +166,9 @@ int os_scroll_offset(os_node_t *scroll);
 void os_scroll_link_opacity(os_node_t *scroll, os_node_t *node, int from, int to);
 
 void os_node_set_pos(os_node_t *node, int x, int y);
+/* Spring the node to (x, y) (~0.2 s); done (optional) runs on arrival and may destroy the node */
+typedef void (*os_anim_done_t)(os_node_t *node, void *ctx);
+void os_node_animate_pos(os_node_t *node, int x, int y, os_anim_done_t done, void *ctx);
 void os_node_set_size(os_node_t *node, int w, int h);
 void os_node_set_color(os_node_t *node, os_color_t color);
 void os_node_set_text(os_node_t *node, const char *text);
@@ -186,6 +192,8 @@ void os_node_destroy(os_node_t *node);
 
 /* ---- apps ---- */
 
+typedef enum { OS_BACK_BEGIN, OS_BACK_MOVE, OS_BACK_COMMIT, OS_BACK_CANCEL } os_back_phase_t;
+
 typedef struct {
     const char *id;
     const char *name;
@@ -194,6 +202,11 @@ typedef struct {
     void (*create)(os_node_t *root);        /* build the UI under root (full screen) */
     void (*destroy)(void);                  /* optional: release app state; nodes are freed by the system */
     void (*event)(const os_event_t *event); /* optional: bus events (also while in the background) */
+    bool (*back_gesture)(os_back_phase_t phase, int dx); /* optional: interactive back from the
+                                               left edge. BEGIN: return false when there is
+                                               nothing to go back to (the system then goes home
+                                               on release). MOVE: finger dx (>= 0). COMMIT /
+                                               CANCEL: release. */
 } os_app_t;
 
 /*
@@ -209,6 +222,9 @@ size_t os_app_list(const os_app_t **out, size_t max);
 const os_app_t *os_app_foreground(void);
 /* The home screen tells where an app's icon is: apps open out of it and shrink back into it */
 void os_app_set_icon_node(const os_app_t *app, os_node_t *node);
+
+/* A line in the system log (serial console), tagged with the app */
+void os_log(const char *text);
 
 /* ---- system status ---- */
 
@@ -234,6 +250,8 @@ typedef struct {
     const os_app_t *const *apps;
     size_t napps;
     const char *home;           /* id of the home app (launcher) */
+    void (*storage_ready)(void); /* optional: called once /storage is mounted, before the UI is
+                                    built: register installed apps here (os_system.h) */
 } os_config_t;
 
 /* Start the system services and the UI task. Display and touch must be initialised. */

@@ -45,6 +45,10 @@
 #define FSPICS0_OUT_IDX 110
 
 #define GESTURE_STEP_NS (8 * SCALE_MS)
+/* A lifted finger stays lifted at least this long before the gesture counts as done: the touch
+ * controller reports at its own rate, so a next touch at once would hide the lift (no finger
+ * taps twice within a few milliseconds) */
+#define GESTURE_LIFT_NS (40 * SCALE_MS)
 #define CTL_LINE_MAX    512
 
 typedef struct Amoled216Board {
@@ -72,6 +76,7 @@ typedef struct Amoled216Board {
     int64_t gesture_len_ns;
     int gx0, gy0, gx1, gy1;
     bool gesture_active;
+    bool gesture_lifted;       /* released, waiting GESTURE_LIFT_NS before "done" */
 
     CharBackend ctl;
     char line[CTL_LINE_MAX];
@@ -195,11 +200,17 @@ static void gesture_step(void *opaque)
     const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     const int64_t t = now - board.gesture_start_ns;
 
+    if (board.gesture_lifted) {
+        board.gesture_lifted = false;
+        board.gesture_active = false;
+        ctl_reply("event gesture-done");
+        return;
+    }
     if (t >= board.gesture_len_ns) {
         touch(true, board.gx1, board.gy1);
         touch(false, board.gx1, board.gy1);
-        board.gesture_active = false;
-        ctl_reply("event gesture-done");
+        board.gesture_lifted = true;
+        timer_mod(board.gesture_timer, now + GESTURE_LIFT_NS);
         return;
     }
     const int x = board.gx0 + (int)((int64_t)(board.gx1 - board.gx0) * t / board.gesture_len_ns);

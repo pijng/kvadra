@@ -14,7 +14,16 @@
   "lightning": 58078,
   "caret-left": 57656,
   "squares-four": 58468,
-  "moon": 58160
+  "moon": 58160,
+  "caret-right": 57658,
+  "check": 57730,
+  "info": 58062,
+  "lock-simple": 58120,
+  "device-mobile": 57824,
+  "monitor": 58158,
+  "power": 58330,
+  "arrow-clockwise": 57398,
+  "x": 58614
  },
  "fill": {
   "wifi-high": 58602,
@@ -31,7 +40,16 @@
   "lightning": 58078,
   "caret-left": 57656,
   "squares-four": 58468,
-  "moon": 58160
+  "moon": 58160,
+  "caret-right": 57658,
+  "check": 57730,
+  "info": 58062,
+  "lock-simple": 58120,
+  "device-mobile": 57824,
+  "monitor": 58158,
+  "power": 58330,
+  "arrow-clockwise": 57398,
+  "x": 58614
  },
  "bold": {
   "wifi-high": 58602,
@@ -48,6 +66,18 @@
   "lightning": 58078,
   "caret-left": 57656,
   "squares-four": 58468,
-  "moon": 58160
+  "moon": 58160,
+  "caret-right": 57658,
+  "check": 57730,
+  "info": 58062,
+  "lock-simple": 58120,
+  "device-mobile": 57824,
+  "monitor": 58158,
+  "power": 58330,
+  "arrow-clockwise": 57398,
+  "x": 58614,
+  "hash": 58018,
+  "plus": 58324,
+  "minus": 58154
  }
 }

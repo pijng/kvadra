@@ -10,6 +10,9 @@ IDF_PATH="${IDF_PATH:-$HOME/esp/esp-idf}"
 . "$IDF_PATH/export.sh" >/dev/null
 set -u
 
+# WASM apps -> firmware/build/storage (the /storage image)
+python3 "$ROOT/tools/build_wasm_apps.py"
+
 cd "$ROOT/firmware"
 idf.py build
 

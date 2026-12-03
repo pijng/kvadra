@@ -18,6 +18,9 @@ Checks:
     swipe from the left edge and by a flick up from the bottom; apps keep running;
   - app switcher: a slow pull up from the bottom opens it with a card per running app, a tap on
     a card opens that app, a card flicked up closes its app, a tap outside goes home;
+  - lock screen and sleep: PWR puts the screen to sleep (always-on clock), a tap wakes it to the
+    lock screen, a short swipe up does not unlock, a long one does; long PWR opens the power
+    menu (cancel closes it, the restart capsule reboots, the power off capsule ends the emulator);
   - settings survive a reboot (NVS in flash).
 
 The emulator writes to its flash image, so the test runs on a copy in --out.
@@ -56,17 +59,23 @@ def stats_fields(line):
     return out
 
 
-# Partitions holding state from earlier runs (firmware/partitions.csv): settings and app storage.
-# The build image may have been used by an interactive emulator session, which writes to it.
-STATE_PARTITIONS = ((0x9000, 0x6000), (0xAB0000, 0x550000))
+# Partitions holding state from earlier runs (firmware/partitions.csv). The build image may have
+# been used by an interactive emulator session, which writes to it: settings are erased, the app
+# storage goes back to the image the build made (installed apps, tools/build_wasm_apps.py).
+NVS = (0x9000, 0x6000)
+STORAGE = (0xAB0000, 0x550000)
+STORAGE_IMAGE = os.path.join(ROOT, "firmware/build/storage.bin")
 
 
 def fresh_image(src, dst):
-    """Copy the flash image with the settings and storage partitions erased (as on a new device)"""
+    """Copy the flash image as on a new device: no settings, the storage as built"""
     with open(src, "rb") as f:
         data = bytearray(f.read())
-    for off, size in STATE_PARTITIONS:
-        data[off:off + size] = b"\xff" * size
+    off, size = NVS
+    data[off:off + size] = b"\xff" * size
+    off, size = STORAGE
+    storage = open(STORAGE_IMAGE, "rb").read() if os.path.exists(STORAGE_IMAGE) else b""
+    data[off:off + size] = storage + b"\xff" * (size - len(storage))
     with open(dst, "wb") as f:
         f.write(data)
 
@@ -293,7 +302,8 @@ def main():
             nonlocal pos
             if not ctl.call(command).startswith("ok"):
                 failures.append(f"control command failed: {command}")
-            ctl.wait_event("gesture-done", args.seconds)
+            if command.split()[0] in ("tap", "swipe"):
+                ctl.wait_event("gesture-done", args.seconds)
             # Skip what the console printed so far and the STATS second in progress; the next
             # STATS line covers a whole second after the gesture, when the spring has settled
             pos = os.path.getsize(log)
@@ -374,28 +384,42 @@ def main():
         expect("swipe 400 240 80 240 300", {"page": 1}, "swipe left shows the second home page")
         expect("swipe 80 240 400 240 300", {"page": 0}, "swipe right goes back to the first page")
 
-        # Apps: icons (Settings 128,132 / System 352,132), Settings (brightness, microphone),
-        # System, home by button / edge swipe / flick
+        # Apps: icons (Settings 128,132 / System 352,132). Settings is a list of sections
+        # (Wi-Fi 194, Bluetooth 262, Экран 354, Звук 422) that open screens of their own.
         expect("tap 128 132", {"app": "settings", "running": 1}, "the icon opens Settings")
+        ctl.call("shot " + os.path.join(args.out, "settings_main.ppm"))
+        ui_after("tap 240 354")                                          # Экран
         # Brightness slider (row centre y 226): at 255 the knob is at x 381; 288 px of travel for
         # 245 steps, so 29 px to the left is ~230
         got = ui_after("swipe 381 226 352 226 300")
         if got["app"] != "settings" or not 225 <= got["bright"] <= 235:
             failures.append(f"dragging the slider lowers the brightness: got {got['bright']}, expected ~230")
-        expect("tap 240 414", {"app": "settings", "mic": 0}, "the Microphone row turns the microphone off")
         path = os.path.join(args.out, "settings.ppm")
         ctl.call(f"shot {path}")
-        expect_pixel(path, 400, 414, (255, 255, 255), "Settings shows the microphone off (knob on the left)")
         expect_pixel(path, 200, 226, (94, 92, 230), "the slider is filled up to the knob")
         expect_pixel(path, 352, 226, (255, 255, 255), "the slider knob is at the brightness")
+        # A tap on a pushed screen must not reach the slider of the screen under it
+        # (Автоблокировка row 346 -> list; "30 секунд" row at y 226 = the slider row below)
+        bright = got["bright"]
+        ui_after("tap 240 346")
+        expect("tap 120 226", {"app": "settings", "bright": bright},
+               "a tap on a pushed screen does not move the slider of the screen under it")
+        ui_after("tap 60 72")
+        expect("tap 60 72", {"app": "settings"}, "the back link returns to the list")
+        ui_after("tap 240 422")                                          # Звук
+        expect("tap 240 294", {"app": "settings", "mic": 0}, "the Microphone row turns the microphone off")
+        path = os.path.join(args.out, "settings_sound.ppm")
+        ctl.call(f"shot {path}")
+        expect_pixel(path, 400, 294, (255, 255, 255), "Sound shows the microphone off (knob on the left)")
         # Control Center works over an app, and the app sees the change made there
         expect("swipe 240 4 240 400 300", {"app": "settings", "shade": CC}, "Control Center opens over an app")
         expect("tap 72 384", {"app": "settings", "shade": CC, "mic": 1}, "the microphone button over an app")
         expect("tap 240 450", {"app": "settings", "shade": 0}, "a tap on empty glass closes it over an app")
         path = os.path.join(args.out, "settings_after_shade.ppm")
         ctl.call(f"shot {path}")
-        expect_pixel(path, 390, 414, (48, 209, 88), "Settings follows the change made in Control Center")
-        expect("swipe 4 240 300 240 300", {"app": "launcher", "running": 1}, "swipe from the left edge goes home")
+        expect_pixel(path, 390, 294, (48, 209, 88), "Settings follows the change made in Control Center")
+        expect("swipe 4 240 300 240 300", {"app": "settings", "running": 1}, "swipe from the left edge goes back a screen")
+        expect("swipe 4 240 300 240 300", {"app": "launcher", "running": 1}, "on the first screen it goes home")
         expect("tap 352 132", {"app": "system", "running": 2}, "the icon opens System")
         ctl.call("shot " + os.path.join(args.out, "system.ppm"))
         expect("tap 60 72", {"app": "launcher", "running": 2}, "the back button goes home")
@@ -415,6 +439,9 @@ def main():
         expect("swipe 240 476 240 250 1200", {"switcher": 1, "cards": 1, "app": "launcher"},
                "a slow pull up on the home screen opens the switcher")
         expect("swipe 240 476 240 300 300", {"switcher": 0, "app": "launcher"}, "a swipe up in the switcher goes home")
+        expect("swipe 240 476 240 250 1200", {"switcher": 1, "cards": 1}, "the switcher opens with one card")
+        expect("swipe 240 300 240 40 200", {"switcher": 0, "cards": 0, "running": 0, "app": "launcher"},
+               "closing the last card goes straight home")
         # Brightness slider in Control Center (x 136..288, y 112..432): dragging down lowers it,
         # and the drag does not close Control Center
         before = got["bright"]
@@ -426,10 +453,56 @@ def main():
         final_bright = got["bright"]
         expect("tap 240 450", {"shade": 0}, "a tap on empty glass closes it")
 
+        # Installed WASM app (apps/counter, from the /storage image): opens from its icon (third
+        # slot), taps reach it (+ 384,224 / − 96,224), nav push, back gesture, home
+        expect("tap 128 310", {"app": "counter"}, "the WASM app opens from its icon")
+        for _ in range(3):
+            ui_after("tap 384 224")
+        expect("tap 96 224", {"app": "counter"}, "taps reach the WASM app")
+        got = ui_after("tap 240 406")
+        path = os.path.join(args.out, "wasm_about.ppm")
+        ctl.call(f"shot {path}")
+        expect("swipe 4 240 300 240 300", {"app": "counter"}, "the back swipe pops the WASM app's screen")
+        path = os.path.join(args.out, "wasm_app.ppm")
+        ctl.call(f"shot {path}")
+        expect("swipe 4 240 300 240 300", {"app": "launcher"}, "the back swipe at its first screen goes home")
+        if "wasm: " not in open(log, errors="replace").read() or "counter: kvadra" in open(log, errors="replace").read():
+            failures.append("the WASM app was not installed or trapped (see console.log)")
+
+        # Lock screen and sleep (always-on display is on by default)
+        expect("key pwr", {"locked": 1, "display": "aod"}, "PWR puts the screen to sleep with the clock on")
+        path = os.path.join(args.out, "aod.ppm")
+        ctl.call(f"shot {path}")
+        expect_pixel(path, 240, 400, (0, 0, 0), "the always-on display is black around the clock")
+        expect("tap 240 300", {"locked": 1, "display": "on"}, "a tap wakes the screen to the lock screen")
+        ctl.call("shot " + os.path.join(args.out, "lock.ppm"))
+        expect("swipe 240 400 240 340 300", {"locked": 1}, "a short swipe up does not unlock")
+        expect("swipe 240 400 240 120 300", {"locked": 0, "app": "launcher"}, "a swipe up unlocks")
+        expect("key pwr-long", {"menu": 1, "locked": 0}, "long PWR opens the power menu")
+        ctl.call("shot " + os.path.join(args.out, "power_menu.ppm"))
+        expect("swipe 84 268 220 268 300", {"menu": 1}, "a capsule released half way does nothing")
+        expect("tap 240 358", {"menu": 0}, "Cancel closes the power menu")
+
         torn = int(re.search(r"torn=(\d+)", ctl.call("stats")).group(1)) - torn0
         print(f"panel: {torn} torn scan passes over the whole run")
         if torn:
             failures.append(f"{torn} torn scan passes during the animations")
+
+        # Restart from the power menu: the firmware boots again (settings flushed first)
+        ui_after("key pwr-long")
+        boot_pos = os.path.getsize(log)
+        ctl.call("swipe 84 268 430 268 400")
+        _, boot_pos = wait_for(log, r"BOOT ok", args.seconds, boot_pos)
+        pos = wait_splash(log, args.seconds, boot_pos)
+        print("power menu: restart booted again")
+        # Power off: the PMU cuts the power, the emulator ends
+        ui_after("key pwr-long")
+        ctl.call("swipe 84 156 430 156 400")
+        try:
+            proc.wait(args.seconds)
+            print("power menu: powered off")
+        except subprocess.TimeoutExpired:
+            failures.append("the power off capsule did not power the board off")
     except Exception as e:  # noqa: BLE001 - report any harness failure as a test failure
         failures.append(f"{type(e).__name__}: {e}")
     finally:
