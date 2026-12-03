@@ -128,6 +128,11 @@ struct Co5300State {
     /* Surface rows changed since the UI last refreshed (picture rows) */
     uint32_t dirty_y0;
     uint32_t dirty_y1;
+    /* Rows presented during the current scan pass, copied to the window when the pass ends:
+     * the host window refreshes at its own times, so copying rows as the scan passes would
+     * show a seam between two frames for a whole window refresh (a tear the panel never shows
+     * to the eye at 60 Hz) */
+    uint32_t pass_y0, pass_y1;
 };
 
 /* ---------- presentation ---------- */
@@ -242,7 +247,17 @@ static void present_rows(Co5300State *s, uint32_t y0, uint32_t y1)
             dst[x] = dark ? 0 : s->all_on ? shade(s, 0xFFFFFF) : shade(s, src[x]);
         }
     }
-    blit_rows(s, y0, y1);
+    s->pass_y0 = MIN(s->pass_y0, y0);
+    s->pass_y1 = MAX(s->pass_y1, y1);
+}
+
+static void blit_pass(Co5300State *s)
+{
+    if (s->pass_y0 < s->pass_y1) {
+        blit_rows(s, s->pass_y0, s->pass_y1);
+    }
+    s->pass_y0 = H;
+    s->pass_y1 = 0;
 }
 
 static uint32_t current_line(Co5300State *s, int64_t now)
@@ -269,6 +284,7 @@ static void scan_advance(Co5300State *s)
 
     if (now - s->frame_start_ns >= frame_ns) {
         present_rows(s, s->presented, H);
+        blit_pass(s);
         if (s->pass_torn) {
             s->torn++;
         }

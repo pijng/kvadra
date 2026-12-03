@@ -9,15 +9,15 @@
 #define PER_PAGE    4
 #define MIN_PAGES   2
 #define MAX_ICONS   32
-#define ICON        104
-#define ICON_R      26
-#define COL0_X      88
-#define COL1_X      288
-#define ROW0_Y      26          /* relative to the pager */
-#define ROW1_Y      200
+#define ICON        112
+#define ICON_R      OS_RADIUS_L
+#define COL0_X      72
+#define COL1_X      296
+#define ROW0_Y      28          /* relative to the pager */
+#define ROW1_Y      206
 #define LABEL_DY    (ICON + 8)
 #define PAGER_H     (OS_SAFE_BOTTOM - OS_SAFE_TOP)
-#define DOTS_Y      (PAGER_H - 24)
+#define DOTS_Y      (PAGER_H - 22)
 
 static void icon_tap(os_node_t *node, void *ctx)
 {
@@ -45,8 +45,10 @@ static void create(os_node_t *root)
         os_node_t *icon = os_node_rect(page, x, y, ICON, ICON, ICON_R, apps[i]->color);
         os_node_on_tap(icon, icon_tap, (void *)apps[i]);
         os_app_set_icon_node(apps[i], icon);
-        os_node_icon(page, x + (ICON - 56) / 2, y + (ICON - 56) / 2, apps[i]->icon, KIT_TEXT);
-        os_node_text(page, x + ICON / 2, y + LABEL_DY, OS_FONT_BODY, OS_ALIGN_CENTER, KIT_TEXT, apps[i]->name);
+        int iw, ih;
+        os_icon_size(apps[i]->icon, &iw, &ih);
+        os_node_icon(page, x + (ICON - iw) / 2, y + (ICON - ih) / 2, apps[i]->icon, KIT_TEXT);
+        os_node_text(page, x + ICON / 2, y + LABEL_DY, OS_FONT_CAPTION, OS_ALIGN_CENTER, KIT_TEXT, apps[i]->name);
     }
 }
 

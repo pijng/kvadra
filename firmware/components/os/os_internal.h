@@ -40,6 +40,8 @@ void power_get(int *percent, bool *charging);
 esp_err_t wallpaper_init(void);
 /* WALLPAPER_W x WALLPAPER_H pixels: 0 sharp .. WALLPAPER_LEVELS glass */
 const uint16_t *wallpaper_level(int k);
+/* The glass lightened: platters (modules, buttons) on the glass */
+const uint16_t *wallpaper_raised(void);
 
 /* ---- scene ---- */
 
@@ -66,7 +68,7 @@ void scene_set_radius(os_node_t *node, int radius);
 /* Screen box from the last scene_prepare */
 void scene_box(const os_node_t *node, int *x, int *y, int *w, int *h);
 /* Source of glass nodes: WALLPAPER_W x WALLPAPER_H */
-void scene_set_glass(const uint16_t *pixels);
+void scene_set_glass(const uint16_t *backdrop, const uint16_t *raised);
 /* Compute absolute geometry, collect the damage of everything that changed since the last frame */
 void scene_prepare(damage_t *dmg);
 /* Bring the geometry up to date now (e.g. to snapshot a just-created app); the damage is kept
@@ -133,7 +135,7 @@ void slider_release_owner(os_node_t *owner);
 /* Touch at (x, y) takes hold of the slider there; false when there is none. system_only: only
  * sliders of the system UI (the shade over an app must not reach the app's sliders) */
 bool slider_grab(int x, int y, bool system_only);
-void slider_drag(int dx);
+void slider_drag(int dx, int dy);
 /* tap: the finger did not move, jump to x */
 void slider_release(bool tap, int x);
 

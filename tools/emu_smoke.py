@@ -56,6 +56,21 @@ def stats_fields(line):
     return out
 
 
+# Partitions holding state from earlier runs (firmware/partitions.csv): settings and app storage.
+# The build image may have been used by an interactive emulator session, which writes to it.
+STATE_PARTITIONS = ((0x9000, 0x6000), (0xAB0000, 0x550000))
+
+
+def fresh_image(src, dst):
+    """Copy the flash image with the settings and storage partitions erased (as on a new device)"""
+    with open(src, "rb") as f:
+        data = bytearray(f.read())
+    for off, size in STATE_PARTITIONS:
+        data[off:off + size] = b"\xff" * size
+    with open(dst, "wb") as f:
+        f.write(data)
+
+
 def wait_splash(log, timeout, pos):
     """Wait for the first STATS line after the boot splash; returns the log offset after it"""
     while True:
@@ -199,7 +214,7 @@ def main():
 
     os.makedirs(args.out, exist_ok=True)
     image = os.path.join(args.out, "flash.bin")
-    shutil.copyfile(args.image, image)
+    fresh_image(args.image, image)
     proc, log, sock, qmp_path = start_emulator(image, args.out, "")
     failures = []
     final_bright = None
@@ -323,65 +338,68 @@ def main():
         ctl.wait_event("gesture-done", args.seconds)
         # Let the lift reach the firmware before the next touch (one touch scan is 10 ms)
         _, pos = wait_for(log, STATS_RE.pattern, args.seconds, os.path.getsize(log))
-        expect("tap 240 420", (0, 0, 0), "tap below the shade closes it")
+        # Control Center: full screen; toggles in a column (Wi-Fi 72,160 / Bluetooth 72,272 /
+        # microphone 72,384), brightness and volume sliders to the right; empty glass at the bottom
+        CC = 480
+        expect("tap 240 450", (0, 0, 0), "a tap on empty glass closes Control Center")
 
         expect("swipe 240 240 240 420 300", (0, 0, 0), "a swipe away from the top edge must not open the shade")
-        expect("swipe 240 4 240 330 300", (280, 0, 0), "pull from the top edge opens the shade")
-        expect("tap 124 125", (280, 1, 0), "tap on Wi-Fi turns it on")
-        expect("tap 356 125", (280, 1, 1), "tap on Bluetooth turns it on")
+        expect("swipe 240 4 240 400 300", (CC, 0, 0), "pull from the top edge opens Control Center")
+        expect("tap 72 160", (CC, 1, 0), "tap on Wi-Fi turns it on")
+        expect("tap 72 272", (CC, 1, 1), "tap on Bluetooth turns it on")
         path = os.path.join(args.out, "shade_open.ppm")
         ctl.call(f"shot {path}")
-        # Both tiles on: the left one is drawn by core 1, the right one by core 0
-        expect_pixel(path, 124, 125, (10, 132, 255), "the panel shows the Wi-Fi tile on")
-        expect_pixel(path, 420, 125, (10, 132, 255), "the panel shows the Bluetooth tile on")
-        expect("tap 124 125", (280, 0, 1), "second tap on Wi-Fi turns it off")
-        expect("swipe 240 230 240 20 300", (0, 0, 1), "swipe up closes the shade")
-        expect("swipe 240 4 240 330 300", (280, 0, 1), "the shade opens again with the tiles as left")
-        expect("tap 240 400", (0, 0, 1), "tap below the shade closes it")
+        expect_pixel(path, 40, 160, (94, 92, 230), "the Wi-Fi button is on (accent disc)")
+        expect_pixel(path, 40, 272, (94, 92, 230), "the Bluetooth button is on (accent disc)")
+        expect("tap 72 160", (CC, 0, 1), "second tap on Wi-Fi turns it off")
+        expect("swipe 240 445 240 100 300", (0, 0, 1), "swipe up closes Control Center")
+        expect("swipe 240 4 240 400 300", (CC, 0, 1), "it opens again with the toggles as left")
+        expect("tap 240 450", (0, 0, 1), "a tap on empty glass closes it")
         expect("swipe 240 4 240 60 600", (0, 0, 1), "a short slow pull springs back closed")
         # The same tap through QEMU's host input path (as a mouse in the window does): the button
         # event comes first, the position after it, in one batch
-        expect("swipe 240 4 240 330 300", (280, 0, 1), "pull from the top edge opens the shade")
+        expect("swipe 240 4 240 400 300", (CC, 0, 1), "pull from the top edge opens Control Center")
         qmp = Qmp(qmp_path, ctl)
-        qmp.tap(124, 125)
+        qmp.tap(72, 160)
         m, pos = wait_for(log, STATS_RE.pattern, args.seconds, pos)
         m, pos = wait_for(log, STATS_RE.pattern, args.seconds, pos)
         m, pos = wait_for(log, STATS_LINE, args.seconds, pos)
         state = stats_fields(m.group(0))
-        print(f"ui: {'host mouse tap 124 125':28s} -> shade={state['shade']} wifi={state['wifi']} bt={state['bt']}")
-        if (state["shade"], state["wifi"], state["bt"]) != (280, 1, 1):
-            failures.append(f"host mouse tap on Wi-Fi: {state}, expected shade=280 wifi=1 bt=1")
-        expect("tap 240 400", (0, 1, 1), "tap below the shade closes it")
+        print(f"ui: {'host mouse tap 72 160':28s} -> shade={state['shade']} wifi={state['wifi']} bt={state['bt']}")
+        if (state["shade"], state["wifi"], state["bt"]) != (CC, 1, 1):
+            failures.append(f"host mouse tap on Wi-Fi: {state}, expected shade={CC} wifi=1 bt=1")
+        expect("tap 240 450", (0, 1, 1), "a tap on empty glass closes it")
 
         # Home screen pages
         expect("swipe 400 240 80 240 300", {"page": 1}, "swipe left shows the second home page")
         expect("swipe 80 240 400 240 300", {"page": 0}, "swipe right goes back to the first page")
 
-        # Apps: icons, Settings (brightness, switches), System, home by button / edge swipe / flick
-        expect("tap 140 120", {"app": "settings", "running": 1}, "the icon opens Settings")
-        # Brightness slider: 255 puts the knob at the right end (centre x 404); 33..34 px to the
-        # left of 328 px of travel is 255 - 245 * 33.5 / 328 = 230 (either last touch sample)
-        expect("swipe 404 186 370 186 300", {"app": "settings", "bright": 230},
-               "dragging the slider lowers the brightness")
-        expect("tap 240 264", {"app": "settings", "wifi": 0}, "the Wi-Fi row turns Wi-Fi off")
+        # Apps: icons (Settings 128,132 / System 352,132), Settings (brightness, microphone),
+        # System, home by button / edge swipe / flick
+        expect("tap 128 132", {"app": "settings", "running": 1}, "the icon opens Settings")
+        # Brightness slider (row centre y 226): at 255 the knob is at x 381; 288 px of travel for
+        # 245 steps, so 29 px to the left is ~230
+        got = ui_after("swipe 381 226 352 226 300")
+        if got["app"] != "settings" or not 225 <= got["bright"] <= 235:
+            failures.append(f"dragging the slider lowers the brightness: got {got['bright']}, expected ~230")
+        expect("tap 240 414", {"app": "settings", "mic": 0}, "the Microphone row turns the microphone off")
         path = os.path.join(args.out, "settings.ppm")
         ctl.call(f"shot {path}")
-        expect_pixel(path, 402, 264, (255, 255, 255), "Settings shows Wi-Fi off (knob on the left)")
-        expect_pixel(path, 402, 320, (48, 209, 88), "Settings shows Bluetooth on (green track)")
-        expect_pixel(path, 300, 186, (10, 132, 255), "the slider is filled up to the knob")
-        expect_pixel(path, 371, 186, (255, 255, 255), "the slider knob is at the brightness")
-        # The shade works over an app, and the app sees the change made in the shade
-        expect("swipe 240 4 240 330 300", {"app": "settings", "shade": 280}, "the shade opens over an app")
-        expect("tap 124 125", {"app": "settings", "shade": 280, "wifi": 1}, "Wi-Fi tile over an app")
-        expect("tap 240 400", {"app": "settings", "shade": 0}, "tap below the shade closes it over an app")
+        expect_pixel(path, 400, 414, (255, 255, 255), "Settings shows the microphone off (knob on the left)")
+        expect_pixel(path, 200, 226, (94, 92, 230), "the slider is filled up to the knob")
+        expect_pixel(path, 352, 226, (255, 255, 255), "the slider knob is at the brightness")
+        # Control Center works over an app, and the app sees the change made there
+        expect("swipe 240 4 240 400 300", {"app": "settings", "shade": CC}, "Control Center opens over an app")
+        expect("tap 72 384", {"app": "settings", "shade": CC, "mic": 1}, "the microphone button over an app")
+        expect("tap 240 450", {"app": "settings", "shade": 0}, "a tap on empty glass closes it over an app")
         path = os.path.join(args.out, "settings_after_shade.ppm")
         ctl.call(f"shot {path}")
-        expect_pixel(path, 402, 264, (48, 209, 88), "Settings follows the Wi-Fi change made in the shade")
+        expect_pixel(path, 390, 414, (48, 209, 88), "Settings follows the change made in Control Center")
         expect("swipe 4 240 300 240 300", {"app": "launcher", "running": 1}, "swipe from the left edge goes home")
-        expect("tap 340 120", {"app": "system", "running": 2}, "the icon opens System")
+        expect("tap 352 132", {"app": "system", "running": 2}, "the icon opens System")
         ctl.call("shot " + os.path.join(args.out, "system.ppm"))
-        expect("tap 60 64", {"app": "launcher", "running": 2}, "the back button goes home")
-        expect("tap 140 120", {"app": "settings", "running": 2}, "Settings comes back without a restart")
+        expect("tap 60 72", {"app": "launcher", "running": 2}, "the back button goes home")
+        expect("tap 128 132", {"app": "settings", "running": 2}, "Settings comes back without a restart")
         expect("swipe 240 476 240 300 120", {"app": "launcher", "switcher": 0, "running": 2},
                "a flick up from the bottom goes home")
 
@@ -397,14 +415,16 @@ def main():
         expect("swipe 240 476 240 250 1200", {"switcher": 1, "cards": 1, "app": "launcher"},
                "a slow pull up on the home screen opens the switcher")
         expect("swipe 240 476 240 300 300", {"switcher": 0, "app": "launcher"}, "a swipe up in the switcher goes home")
-        # Brightness slider in the shade (knob at bright=230 is near x 357, row y 216): dragging
-        # left lowers it, and it does not reach the app under the shade
-        expect("swipe 240 4 240 330 300", {"shade": 280}, "the shade opens")
-        got = ui_after("swipe 357 216 257 216 400")
-        if not got["bright"] < 200 or got["shade"] != 280:
-            failures.append(f"shade brightness slider: got bright={got['bright']} shade={got['shade']}")
+        # Brightness slider in Control Center (x 136..288, y 112..432): dragging down lowers it,
+        # and the drag does not close Control Center
+        before = got["bright"]
+        expect("swipe 240 4 240 400 300", {"shade": CC}, "Control Center opens")
+        got = ui_after("swipe 212 200 212 300 600")
+        if not got["bright"] < before - 40 or got["shade"] != CC:
+            failures.append(f"Control Center brightness slider: got bright={got['bright']} (from {before}) "
+                            f"shade={got['shade']}")
         final_bright = got["bright"]
-        expect("tap 240 400", {"shade": 0}, "tap below the shade closes it")
+        expect("tap 240 450", {"shade": 0}, "a tap on empty glass closes it")
 
         torn = int(re.search(r"torn=(\d+)", ctl.call("stats")).group(1)) - torn0
         print(f"panel: {torn} torn scan passes over the whole run")
@@ -424,7 +444,7 @@ def main():
             m, pos = wait_for(log, STATS_LINE, args.seconds, pos)
             state = stats_fields(m.group(0))
             print(f"reboot: app={state['app']} wifi={state['wifi']} bt={state['bt']} bright={state['bright']}")
-            want = {"app": "launcher", "wifi": 1, "bt": 1, "bright": final_bright}
+            want = {"app": "launcher", "wifi": 1, "bt": 1, "mic": 1, "bright": final_bright}
             wrong = {k: state.get(k) for k in want if state.get(k) != want[k]}
             if wrong:
                 failures.append(f"settings after reboot: got {wrong}, expected {want}")

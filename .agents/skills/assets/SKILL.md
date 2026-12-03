@@ -17,8 +17,9 @@ tools/build_firmware.sh
 
 - Source: `firmware/assets/fonts/GolosText.ttf` (variable weight 400–900, SIL OFL 1.1, license
   in `OFL.txt` next to it). Chosen by the user; keep it.
-- `FONTS` table: enum name, pixel size, weight. Current: CAPTION 15/500, BODY 19/400,
-  HEADLINE 19/600, TITLE 28/700, LARGE 48/600. Adding a size costs flash (LARGE alone ~80 KB).
+- `FONTS` table (sized for a desk gadget seen from 50–70 cm, ~1.4x phone sizes in mm):
+  CAPTION 20/500, STATUS 22/600, BODY 26/400, HEADLINE 26/600, TITLE 38/700, LARGE 64/600.
+  Adding a size costs flash (LARGE alone ~145 KB). Line height at runtime: `os_font_height()`.
 - `CHARSET`: ASCII, Cyrillic А–я, Ёё and listed symbols (° « » — – − ‹ › … № • · × € ₽).
   Characters outside it render as `?` — add them here and regenerate.
 - Glyphs: FreeType at the exact size, 4-bit alpha, positioned on the baseline; text nodes take
@@ -28,7 +29,13 @@ tools/build_firmware.sh
 
 ## Icons
 
-- `ICONS` table: enum name, size, draw function. Drawn white on black at 4× (`SS`) with Pillow
-  `ImageDraw`, downsampled with LANCZOS to a 4-bit mask; tinted at draw time (`os_node_icon(..., color)`).
-- Keep stroke widths ≥ 1.5 px at the final size; check the result in a screenshot.
-- App icons: 56×56 glyph centred on a 104 px rounded tile (launcher draws the tile).
+- **Phosphor** (MIT) fonts in `firmware/assets/icons/` (Regular, Bold, Fill + `LICENSE`);
+  `codepoints.json` maps names to code points (extracted from the package CSS; to add a name,
+  take it from `@phosphor-icons/web` `src/<weight>/style.css`).
+- `ICONS` table: enum, box size, draw function — `phosphor(name, weight, scale)` centres the
+  glyph in the box; a few shapes are drawn by hand (`icon_battery`). Rendered at 4x, LANCZOS down
+  to a 4-bit mask, tinted at draw time (`os_node_icon(..., color)`); `os_icon_size()` at runtime.
+- Weights: Bold for line glyphs (Wi‑Fi arcs, Bluetooth, chevrons), Fill for solid ones
+  (microphone, sun, speaker, app glyphs). Regular is too thin at these sizes.
+- One enum per size: status bar 24–26, Control Center 34–36, rows 24–30, app glyphs 64.
+- Check new icons in a contact sheet before building (render `ICONS` with PIL), then in the UI.

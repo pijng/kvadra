@@ -3,23 +3,34 @@
 
 /* System fonts: Golos Text (SIL Open Font License 1.1) */
 typedef enum {
-    OS_FONT_CAPTION,   /* 15 px, weight 500 */
-    OS_FONT_BODY,   /* 19 px, weight 400 */
-    OS_FONT_HEADLINE,   /* 19 px, weight 600 */
-    OS_FONT_TITLE,   /* 28 px, weight 700 */
-    OS_FONT_LARGE,   /* 48 px, weight 600 */
+    OS_FONT_CAPTION,   /* 20 px, weight 500 */
+    OS_FONT_STATUS,   /* 22 px, weight 600 */
+    OS_FONT_BODY,   /* 26 px, weight 400 */
+    OS_FONT_HEADLINE,   /* 26 px, weight 600 */
+    OS_FONT_TITLE,   /* 38 px, weight 700 */
+    OS_FONT_LARGE,   /* 64 px, weight 600 */
     OS_FONT_COUNT
 } os_font_t;
 
 /* Monochrome icons (drawn in any colour) */
 typedef enum {
-    OS_ICON_WIFI,   /* 22x16 */
-    OS_ICON_BLUETOOTH,   /* 12x18 */
-    OS_ICON_BATTERY,   /* 29x13 */
-    OS_ICON_BOLT,   /* 9x12 */
-    OS_ICON_GEAR,   /* 56x56 */
-    OS_ICON_CHIP,   /* 56x56 */
-    OS_ICON_SUN_SMALL,   /* 18x18 */
-    OS_ICON_SUN_LARGE,   /* 26x26 */
+    OS_ICON_STATUS_WIFI,   /* 26x26 */
+    OS_ICON_STATUS_BT,   /* 24x24 */
+    OS_ICON_STATUS_MIC_OFF,   /* 24x24 */
+    OS_ICON_BATTERY,   /* 33x14 */
+    OS_ICON_BOLT,   /* 16x16 */
+    OS_ICON_WIFI,   /* 36x36 */
+    OS_ICON_BLUETOOTH,   /* 36x36 */
+    OS_ICON_MIC,   /* 36x36 */
+    OS_ICON_MIC_OFF,   /* 36x36 */
+    OS_ICON_SUN,   /* 34x34 */
+    OS_ICON_SPEAKER,   /* 34x34 */
+    OS_ICON_SUN_SMALL,   /* 24x24 */
+    OS_ICON_SUN_LARGE,   /* 30x30 */
+    OS_ICON_SPEAKER_SMALL,   /* 24x24 */
+    OS_ICON_SPEAKER_LARGE,   /* 30x30 */
+    OS_ICON_BACK,   /* 28x28 */
+    OS_ICON_GEAR,   /* 64x64 */
+    OS_ICON_CHIP,   /* 64x64 */
     OS_ICON_COUNT
 } os_icon_t;

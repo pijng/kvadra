@@ -227,7 +227,7 @@ static void ui_task(void *arg)
             const double n = win_drawn ? win_drawn : 1;
             cst9220_sample_t cur = { 0 };
             cst9220_get_latest(&cur);
-            char shell[160];
+            char shell[224];
             shell_stats(shell, sizeof(shell));
             /* One line per second, parsed by tools/emu_smoke.py */
             printf("STATS fps=%.2f frame_ms=%.2f scanline=%u touches=%lu down=%d x=%d y=%d"

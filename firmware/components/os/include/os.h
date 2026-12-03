@@ -29,7 +29,7 @@ extern "C" {
 #define OS_SCREEN_W         480
 #define OS_SCREEN_H         480
 /* Safe area: the status bar above it, the home indicator below it */
-#define OS_SAFE_TOP         44
+#define OS_SAFE_TOP         48
 #define OS_SAFE_BOTTOM      (OS_SCREEN_H - 28)
 
 /* ---- colours: RGB565 in the panel's byte order ---- */
@@ -37,6 +37,34 @@ extern "C" {
 typedef uint16_t os_color_t;
 #define OS_RGB(r, g, b) \
     ((os_color_t)(((((r) & 0xF8) | (((g) & 0xE0) >> 5))) | (((((g) & 0x1C) << 3) | (((b) & 0xF8) >> 3)) << 8)))
+
+/* ---- design tokens (docs/GUIDELINES.md) ----
+ * Dark iOS 18 palette, Kvadra accent = iOS indigo. Sizes for a desk gadget seen from 50–70 cm.
+ * Greys are chosen to be exact in RGB565 (red/blue in steps of 8, green of 4): the iOS values
+ * would round to greenish greys. */
+
+#define OS_COLOR_BG             OS_RGB(0, 0, 0)         /* screens (AMOLED: off pixels) */
+#define OS_COLOR_GROUP          OS_RGB(32, 32, 32)      /* grouped rows, cards */
+#define OS_COLOR_FILL           OS_RGB(64, 64, 64)      /* inactive controls, tracks */
+#define OS_COLOR_SEPARATOR      OS_RGB(56, 56, 56)
+#define OS_COLOR_TEXT           OS_RGB(255, 255, 255)
+#define OS_COLOR_SECONDARY      OS_RGB(152, 152, 160)   /* captions, values */
+#define OS_COLOR_ACCENT         OS_RGB(94, 92, 230)     /* actions, links, "on" */
+#define OS_COLOR_GREEN          OS_RGB(48, 209, 88)     /* switches on, charging */
+#define OS_COLOR_RED            OS_RGB(255, 69, 58)     /* destructive, warnings */
+#define OS_COLOR_ORANGE         OS_RGB(255, 159, 10)
+
+#define OS_SPACE_XS             4                       /* spacing scale (multiples of 4) */
+#define OS_SPACE_S              8
+#define OS_SPACE_M              16
+#define OS_SPACE_L              24
+#define OS_SPACE_XL             32
+#define OS_MARGIN               20                      /* screen edge to content */
+
+#define OS_RADIUS_S             10                      /* small chips */
+#define OS_RADIUS_M             18                      /* groups, cards */
+#define OS_RADIUS_L             28                      /* modules, app icons */
+#define OS_TOUCH_MIN            56                      /* smallest touch target side */
 
 /* ---- events (system bus) ---- */
 
@@ -66,6 +94,9 @@ void os_publish(const os_event_t *event);
 #define OS_BRIGHTNESS_DEFAULT   255
 #define OS_SETTING_WIFI         "wifi"      /* 0/1 */
 #define OS_SETTING_BT           "bt"        /* 0/1 */
+#define OS_SETTING_VOLUME       "volume"    /* 0..100, default OS_VOLUME_DEFAULT */
+#define OS_VOLUME_DEFAULT       60
+#define OS_SETTING_MIC          "mic"       /* 0/1: microphone allowed, default 1 */
 
 int32_t os_setting_get(const char *key, int32_t def);
 /* Stores the value; publishes OS_EVT_SETTING_CHANGED when it changed */
@@ -90,6 +121,8 @@ os_node_t *os_node_text(os_node_t *parent, int x, int y, os_font_t font, os_alig
 os_node_t *os_node_icon(os_node_t *parent, int x, int y, os_icon_t icon, os_color_t color);
 /* Frosted backdrop: the blurred, darkened wallpaper under the rectangle */
 os_node_t *os_node_glass(os_node_t *parent, int x, int y, int w, int h, int radius);
+/* Raised glass: a lighter frosted platter on top of glass (modules, buttons over the backdrop) */
+os_node_t *os_node_glass_raised(os_node_t *parent, int x, int y, int w, int h, int radius);
 
 /*
  * Horizontal pages, iOS home screen style: full screen width, swiped left and right with the
@@ -106,6 +139,12 @@ os_node_t *os_pager_page(os_node_t *pager, int i);
 typedef void (*os_slider_cb_t)(os_node_t *slider, int value, void *ctx);
 os_node_t *os_node_slider(os_node_t *parent, int x, int y, int w, int min, int max, int value, os_slider_cb_t cb,
                           void *ctx);
+/*
+ * Control Center slider: a w x h (tall) platter filled from the bottom, an icon at the bottom.
+ * The finger drags the level up and down.
+ */
+os_node_t *os_node_slider_fill(os_node_t *parent, int x, int y, int w, int h, os_icon_t icon, int min, int max,
+                               int value, os_slider_cb_t cb, void *ctx);
 /* Set the value without calling cb (ignored while the finger holds the slider) */
 void os_slider_set(os_node_t *slider, int value);
 
@@ -133,6 +172,10 @@ void os_node_set_opacity(os_node_t *node, uint8_t opacity);
 
 /* Width of the text in pixels */
 int os_text_width(os_font_t font, const char *text);
+/* Line height of a font (ascent + descent): a text node at y covers y .. y + height */
+int os_font_height(os_font_t font);
+/* Size of an icon in pixels */
+void os_icon_size(os_icon_t icon, int *w, int *h);
 
 typedef void (*os_tap_cb_t)(os_node_t *node, void *ctx);
 /* Call cb when the node is tapped (its area) */

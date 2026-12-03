@@ -43,7 +43,7 @@ def main():
     shutil.rmtree(args.out, ignore_errors=True)
     os.makedirs(args.out)
     image = os.path.join(args.out, "flash.bin")
-    shutil.copyfile(args.image, image)
+    e.fresh_image(args.image, image)
     proc, log, sock, _ = e.start_emulator(image, args.out, "")
     shots = []
 

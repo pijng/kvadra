@@ -15,13 +15,15 @@
 #define WW WALLPAPER_W
 #define WH WALLPAPER_H
 #define BLUR_RADIUS     10      /* source pixels (20 on screen), three box passes ~ gaussian */
-#define GLASS_DARKEN    0.55f   /* glass = blurred * (1 - k) + GLASS_TINT * k */
+#define GLASS_DARKEN    0.55f
+#define GLASS_RAISE     0.14f   /* raised glass = glass + (white - glass) * k */   /* glass = blurred * (1 - k) + GLASS_TINT * k */
 #define GLASS_TINT_R    16.0f
 #define GLASS_TINT_G    16.0f
 #define GLASS_TINT_B    22.0f
 
 static const char *TAG = "os.wallpaper";
 static uint16_t *s_levels[WALLPAPER_LEVELS + 1];   /* 0: sharp .. WALLPAPER_LEVELS: glass */
+static uint16_t *s_raised;                          /* glass lightened: platters on the glass */
 
 typedef struct {
     float x, y, r;              /* source pixels */
@@ -77,7 +79,8 @@ esp_err_t wallpaper_init(void)
     float *ch = heap_caps_malloc(n * 3 * sizeof(float), MALLOC_CAP_SPIRAM);
     float *sharp = heap_caps_malloc(n * 3 * sizeof(float), MALLOC_CAP_SPIRAM);
     float *tmp = heap_caps_malloc(n * sizeof(float), MALLOC_CAP_SPIRAM);
-    bool ok = ch && sharp && tmp;
+    s_raised = heap_caps_malloc(n * 2, MALLOC_CAP_SPIRAM);
+    bool ok = ch && sharp && tmp && s_raised;
     for (int k = 0; k <= WALLPAPER_LEVELS && ok; k++) {
         s_levels[k] = heap_caps_malloc(n * 2, MALLOC_CAP_SPIRAM);
         ok = s_levels[k] != NULL;
@@ -127,10 +130,20 @@ esp_err_t wallpaper_init(void)
                                    sharp[2 * n + i] + (cb[i] - sharp[2 * n + i]) * t);
         }
     }
+    /* Raised: the glass with ~14% white over it (iOS module material on the Control Center) */
+    for (size_t i = 0; i < n; i++) {
+        s_raised[i] = to_px(i, cr[i] + (255 - cr[i]) * GLASS_RAISE, cg[i] + (255 - cg[i]) * GLASS_RAISE,
+                            cb[i] + (255 - cb[i]) * GLASS_RAISE);
+    }
     free(ch);
     free(sharp);
     free(tmp);
     return ESP_OK;
+}
+
+const uint16_t *wallpaper_raised(void)
+{
+    return s_raised;
 }
 
 const uint16_t *wallpaper_level(int k)

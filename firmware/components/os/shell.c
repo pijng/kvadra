@@ -49,25 +49,23 @@ static const char *TAG = "os.shell";
 #define CLOSE_FLICK_PX_S    800.0f
 #define VELOCITY_WINDOW_US  80000
 
-/* Status bar */
-#define BAR_Y               12
+/* Status bar: everything centred on BAR_CY */
+#define BAR_CY              26
 #define BAR_MARGIN          26
+#define BAR_GAP             8
 #define BAT_FILL_X          3           /* level area inside OS_ICON_BATTERY */
 #define BAT_FILL_Y          3
-#define BAT_FILL_W          19
-#define BAT_FILL_H          7
+#define BAT_FILL_W          24
+#define BAT_FILL_H          8
 
-/* Quick settings shade */
-#define SHADE_H             280
-#define BRIGHT_ROW_Y        186         /* brightness panel under the tiles */
-#define BRIGHT_ROW_H        60
-#define SHADE_R             28
-#define TILE_W              206
-#define TILE_H              110
-#define TILE_Y              60
-#define TILE_R              26
-#define TILE_X0             24
-#define TILE_X1             250
+/* Control Center (the shade): full screen glass, modules on a 96 px grid with 16 px gaps */
+#define SHADE_H             H
+#define CC_X0               24
+#define CC_Y0               112
+#define CC_BTN              96          /* round toggle */
+#define CC_GAP              16
+#define CC_SLIDER_W         152
+#define CC_SLIDER_H         (3 * CC_BTN + 2 * CC_GAP)
 #define SCRIM_MAX           150
 
 /* App switcher */
@@ -75,14 +73,12 @@ static const char *TAG = "os.shell";
 #define CARD_H              (H / 2)
 #define CARD_Y              128
 #define CARD_STEP           (CARD_W + 24)
-#define CARD_LABEL_Y        (CARD_Y - 34)
+#define CARD_LABEL_Y        (CARD_Y - 42)
 
 #define PX_WHITE            OS_RGB(255, 255, 255)
-#define PX_DIM              OS_RGB(170, 170, 180)
-#define PX_TILE_ON          OS_RGB(10, 132, 255)
-#define PX_TILE_OFF         OS_RGB(58, 58, 66)
-#define PX_BAT_LOW          OS_RGB(255, 69, 58)
-#define PX_BAT_CHARGE       OS_RGB(48, 209, 88)
+#define PX_DIM              OS_COLOR_SECONDARY
+#define PX_BAT_LOW          OS_COLOR_RED
+#define PX_BAT_CHARGE       OS_COLOR_GREEN
 
 typedef enum {
     STROKE_NONE, STROKE_SHADE, STROKE_BELOW_SHADE, STROKE_BACK, STROKE_HOME, STROKE_SWITCHER, STROKE_APP,
@@ -101,8 +97,9 @@ typedef struct {
 } trect_t;
 
 typedef struct {
-    os_node_t *rect, *icon, *name, *state;
-} tile_t;
+    os_node_t *on;              /* accent disc shown when on */
+    os_node_t *icon, *icon_off; /* icon_off: shown instead of icon when off (may be NULL) */
+} cc_button_t;
 
 static struct {
     /* config */
@@ -123,11 +120,11 @@ static struct {
     bool pending_home;
 
     /* status bar */
-    os_node_t *bar, *time, *wifi, *bt, *pct, *batt, *fill, *bolt;
+    os_node_t *bar, *time, *wifi, *bt, *mic_off, *pct, *batt, *fill, *bolt;
 
     /* shade */
-    os_node_t *scrim, *shade, *bright;
-    tile_t wifi_tile, bt_tile;
+    os_node_t *scrim, *shade, *bright, *volume;
+    cc_button_t wifi_btn, bt_btn, mic_btn;
     spring_t open;
 
     /* switcher */
@@ -518,89 +515,120 @@ static void bar_time(void)
     os_node_set_text(s.time, buf);
 }
 
-/* Right-aligned cluster: [Wi-Fi] [Bluetooth] [bolt] percent [battery] */
+/* Right-aligned cluster: [mic off] [Wi-Fi] [Bluetooth] [bolt] percent [battery] */
+static void bar_place(os_node_t *n, int x, int h)
+{
+    os_node_set_pos(n, x, BAR_CY - h / 2);
+}
+
 static void bar_layout(void)
 {
     int percent;
     bool charging;
     power_get(&percent, &charging);
     const bool wifi = os_setting_get(OS_SETTING_WIFI, 0), bt = os_setting_get(OS_SETTING_BT, 0);
+    const bool mic_off = !os_setting_get(OS_SETTING_MIC, 1);
+    int iw, ih;
 
-    int x = W - BAR_MARGIN - 29;
-    os_node_set_pos(s.batt, x, BAR_Y + 6);
+    os_icon_size(OS_ICON_BATTERY, &iw, &ih);
+    int x = W - BAR_MARGIN - iw;
+    bar_place(s.batt, x, ih);
     const int level = percent < 0 ? 0 : (BAT_FILL_W * percent + 50) / 100;
-    os_node_set_pos(s.fill, x + BAT_FILL_X, BAR_Y + 6 + BAT_FILL_Y);
+    os_node_set_pos(s.fill, x + BAT_FILL_X, BAR_CY - ih / 2 + BAT_FILL_Y);
     os_node_set_size(s.fill, level, BAT_FILL_H);
     os_node_set_color(s.fill, charging ? PX_BAT_CHARGE : percent >= 0 && percent <= 20 ? PX_BAT_LOW : PX_WHITE);
     os_node_set_visible(s.fill, level > 0);
-    x -= 5;
+    x -= 6;
     char buf[8];
     snprintf(buf, sizeof(buf), percent < 0 ? "" : "%d%%", percent);
     os_node_set_text(s.pct, buf);
-    os_node_set_pos(s.pct, x, BAR_Y);
-    x -= os_text_width(OS_FONT_HEADLINE, buf);
+    os_node_set_pos(s.pct, x, BAR_CY - os_font_height(OS_FONT_STATUS) / 2);
+    x -= os_text_width(OS_FONT_STATUS, buf);
     os_node_set_visible(s.bolt, charging);
     if (charging) {
-        x -= 9 + 3;
-        os_node_set_pos(s.bolt, x, BAR_Y + 7);
+        os_icon_size(OS_ICON_BOLT, &iw, &ih);
+        x -= iw + 2;
+        bar_place(s.bolt, x, ih);
     }
-    os_node_set_visible(s.bt, bt);
-    if (bt) {
-        x -= 12 + 10;
-        os_node_set_pos(s.bt, x, BAR_Y + 3);
-    }
-    os_node_set_visible(s.wifi, wifi);
-    if (wifi) {
-        x -= 22 + 10;
-        os_node_set_pos(s.wifi, x, BAR_Y + 5);
+    const struct {
+        os_node_t *node;
+        os_icon_t icon;
+        bool show;
+    } items[] = { { s.bt, OS_ICON_STATUS_BT, bt }, { s.wifi, OS_ICON_STATUS_WIFI, wifi },
+                  { s.mic_off, OS_ICON_STATUS_MIC_OFF, mic_off } };
+    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
+        os_node_set_visible(items[i].node, items[i].show);
+        if (items[i].show) {
+            os_icon_size(items[i].icon, &iw, &ih);
+            x -= iw + BAR_GAP;
+            bar_place(items[i].node, x, ih);
+        }
     }
 }
 
 static void bar_create(os_node_t *parent)
 {
     s.bar = os_node_group(parent, 0, 0);
-    s.time = os_node_text(s.bar, BAR_MARGIN, BAR_Y, OS_FONT_HEADLINE, OS_ALIGN_LEFT, PX_WHITE, "");
-    s.wifi = os_node_icon(s.bar, 0, 0, OS_ICON_WIFI, PX_WHITE);
-    s.bt = os_node_icon(s.bar, 0, 0, OS_ICON_BLUETOOTH, PX_WHITE);
+    s.time = os_node_text(s.bar, BAR_MARGIN, BAR_CY - os_font_height(OS_FONT_STATUS) / 2, OS_FONT_STATUS,
+                          OS_ALIGN_LEFT, PX_WHITE, "");
+    s.wifi = os_node_icon(s.bar, 0, 0, OS_ICON_STATUS_WIFI, PX_WHITE);
+    s.bt = os_node_icon(s.bar, 0, 0, OS_ICON_STATUS_BT, PX_WHITE);
+    s.mic_off = os_node_icon(s.bar, 0, 0, OS_ICON_STATUS_MIC_OFF, OS_COLOR_ORANGE);
     s.bolt = os_node_icon(s.bar, 0, 0, OS_ICON_BOLT, PX_WHITE);
-    s.pct = os_node_text(s.bar, 0, 0, OS_FONT_HEADLINE, OS_ALIGN_RIGHT, PX_WHITE, "");
+    s.pct = os_node_text(s.bar, 0, 0, OS_FONT_STATUS, OS_ALIGN_RIGHT, PX_WHITE, "");
     s.batt = os_node_icon(s.bar, 0, 0, OS_ICON_BATTERY, PX_WHITE);
     s.fill = os_node_rect(s.bar, 0, 0, 0, BAT_FILL_H, 2, PX_WHITE);
     bar_time();
     bar_layout();
 }
 
-/* ---- quick settings shade ---- */
+/* ---- Control Center (the shade) ----
+ *
+ * iOS 18 style: full-screen glass; round toggles that are just an icon on a disc (raised glass
+ * when off, the accent when on); tall fill sliders with the icon at the bottom.
+ */
 
-static void tile_update(tile_t *t, bool on)
+static void cc_button_update(cc_button_t *b, bool on)
 {
-    os_node_set_color(t->rect, on ? PX_TILE_ON : PX_TILE_OFF);
-    os_node_set_text(t->state, on ? "Вкл." : "Выкл.");
-    os_node_set_color(t->state, on ? PX_WHITE : PX_DIM);
+    os_node_set_visible(b->on, on);
+    if (b->icon_off) {
+        os_node_set_visible(b->icon, on);
+        os_node_set_visible(b->icon_off, !on);
+    }
 }
 
-static void tile_tap(os_node_t *node, void *ctx)
+static void cc_button_tap(os_node_t *node, void *ctx)
 {
     (void)node;
     const char *key = ctx;
-    os_setting_set(key, !os_setting_get(key, 0));
+    const int32_t def = !strcmp(key, OS_SETTING_MIC);
+    os_setting_set(key, !os_setting_get(key, def));
 }
 
-static void tile_create(tile_t *t, int x, os_icon_t icon, const char *name, const char *key)
+static void cc_icon(os_node_t *parent, int x, int y, os_icon_t icon, os_node_t **out)
 {
-    t->rect = os_node_rect(s.shade, x, TILE_Y, TILE_W, TILE_H, TILE_R, PX_TILE_OFF);
-    t->icon = os_node_icon(s.shade, x + 20, TILE_Y + 18, icon, PX_WHITE);
-    t->name = os_node_text(s.shade, x + 20, TILE_Y + 48, OS_FONT_HEADLINE, OS_ALIGN_LEFT, PX_WHITE, name);
-    t->state = os_node_text(s.shade, x + 20, TILE_Y + 74, OS_FONT_CAPTION, OS_ALIGN_LEFT, PX_DIM, "");
-    os_node_on_tap(t->rect, tile_tap, (void *)key);
-    tile_update(t, os_setting_get(key, 0));
+    int iw, ih;
+    os_icon_size(icon, &iw, &ih);
+    *out = os_node_icon(parent, x + (CC_BTN - iw) / 2, y + (CC_BTN - ih) / 2, icon, PX_WHITE);
 }
 
-static void bright_changed(os_node_t *slider, int value, void *ctx)
+static void cc_button(cc_button_t *b, int x, int y, os_icon_t icon, os_icon_t icon_off, const char *key, bool on)
+{
+    os_node_t *disc = os_node_glass_raised(s.shade, x, y, CC_BTN, CC_BTN, CC_BTN / 2);
+    os_node_on_tap(disc, cc_button_tap, (void *)key);
+    b->on = os_node_rect(s.shade, x, y, CC_BTN, CC_BTN, CC_BTN / 2, OS_COLOR_ACCENT);
+    cc_icon(s.shade, x, y, icon, &b->icon);
+    b->icon_off = NULL;
+    if (icon_off != icon) {
+        cc_icon(s.shade, x, y, icon_off, &b->icon_off);
+    }
+    cc_button_update(b, on);
+}
+
+static void cc_setting_changed(os_node_t *slider, int value, void *ctx)
 {
     (void)slider;
-    (void)ctx;
-    os_setting_set(OS_SETTING_BRIGHTNESS, value);
+    os_setting_set((const char *)ctx, value);
 }
 
 static void shade_create(os_node_t *parent)
@@ -608,18 +636,22 @@ static void shade_create(os_node_t *parent)
     s.scrim = os_node_rect(parent, 0, 0, W, H, 0, OS_RGB(0, 0, 0));
     os_node_set_visible(s.scrim, false);
     s.shade = os_node_group(parent, 0, -SHADE_H);
-    os_node_glass(s.shade, 0, -SHADE_R, W, SHADE_H + SHADE_R, SHADE_R);
-    tile_create(&s.wifi_tile, TILE_X0, OS_ICON_WIFI, "Wi-Fi", OS_SETTING_WIFI);
-    tile_create(&s.bt_tile, TILE_X1, OS_ICON_BLUETOOTH, "Bluetooth", OS_SETTING_BT);
-    /* Brightness: dim sun — slider — bright sun on a panel as wide as the two tiles */
-    const int pw = TILE_X1 + TILE_W - TILE_X0, mid = BRIGHT_ROW_Y + BRIGHT_ROW_H / 2;
-    os_node_rect(s.shade, TILE_X0, BRIGHT_ROW_Y, pw, BRIGHT_ROW_H, TILE_R, PX_TILE_OFF);
-    os_node_icon(s.shade, TILE_X0 + 16, mid - 9, OS_ICON_SUN_SMALL, PX_WHITE);
-    os_node_icon(s.shade, TILE_X0 + pw - 16 - 26, mid - 13, OS_ICON_SUN_LARGE, PX_WHITE);
-    const int sx = TILE_X0 + 16 + 18 + 12;
-    s.bright = os_node_slider(s.shade, sx, mid, TILE_X0 + pw - 16 - 26 - 12 - sx, 10, 255,
-                              os_setting_get(OS_SETTING_BRIGHTNESS, OS_BRIGHTNESS_DEFAULT), bright_changed, NULL);
-    os_node_rect(s.shade, (W - 44) / 2, SHADE_H - 16, 44, 5, 3, PX_DIM);
+    os_node_glass(s.shade, 0, 0, W, SHADE_H, 0);
+
+    /* Toggles in a column on the left, brightness and volume next to them */
+    const int step = CC_BTN + CC_GAP;
+    cc_button(&s.wifi_btn, CC_X0, CC_Y0, OS_ICON_WIFI, OS_ICON_WIFI, OS_SETTING_WIFI, os_setting_get(OS_SETTING_WIFI, 0));
+    cc_button(&s.bt_btn, CC_X0, CC_Y0 + step, OS_ICON_BLUETOOTH, OS_ICON_BLUETOOTH, OS_SETTING_BT,
+              os_setting_get(OS_SETTING_BT, 0));
+    cc_button(&s.mic_btn, CC_X0, CC_Y0 + 2 * step, OS_ICON_MIC, OS_ICON_MIC_OFF, OS_SETTING_MIC,
+              os_setting_get(OS_SETTING_MIC, 1));
+    const int sx = CC_X0 + step;
+    s.bright = os_node_slider_fill(s.shade, sx, CC_Y0, CC_SLIDER_W, CC_SLIDER_H, OS_ICON_SUN, 10, 255,
+                                   os_setting_get(OS_SETTING_BRIGHTNESS, OS_BRIGHTNESS_DEFAULT), cc_setting_changed,
+                                   (void *)OS_SETTING_BRIGHTNESS);
+    s.volume = os_node_slider_fill(s.shade, sx + CC_SLIDER_W + CC_GAP, CC_Y0, CC_SLIDER_W, CC_SLIDER_H,
+                                   OS_ICON_SPEAKER, 0, 100, os_setting_get(OS_SETTING_VOLUME, OS_VOLUME_DEFAULT),
+                                   cc_setting_changed, (void *)OS_SETTING_VOLUME);
     os_node_set_visible(s.shade, false);
 }
 
@@ -838,7 +870,10 @@ static void stroke_start(const cst9220_sample_t *p)
     s.open0 = s.open.x;
     s.scroll0 = s.scroll.x;
     if (s.open.x >= 1.0f) {
-        s.stroke = p->y < (int)s.open.x ? STROKE_SHADE : STROKE_BELOW_SHADE;
+        /* Open Control Center: its sliders follow the finger at once, anything else on it drags
+         * the shade (a tap on empty glass closes it, see stroke_end) */
+        s.stroke = p->y >= (int)s.open.x ? STROKE_BELOW_SHADE
+                   : s.open.x >= SHADE_H - 1 && slider_grab(p->x, p->y, true) ? STROKE_SLIDER : STROKE_SHADE;
     } else if (s.sw_open) {
         s.stroke = p->y >= H - HOME_ZONE ? STROKE_HOME : STROKE_SWITCHER;
     } else if (p->y < EDGE_ZONE) {
@@ -859,7 +894,7 @@ static void stroke_move(const cst9220_sample_t *p)
 {
     const int dx = p->x - s.x0, dy = p->y - s.y0;
     if (s.stroke == STROKE_SLIDER) {
-        slider_drag(dx);
+        slider_drag(dx, dy);
     }
     if (!s.moved) {
         if (abs(dx) <= TOUCH_SLOP && abs(dy) <= TOUCH_SLOP) {
@@ -872,11 +907,6 @@ static void stroke_move(const cst9220_sample_t *p)
         }
         if (s.stroke == STROKE_APP && s.axis == 2 && scroll_grab(s.x0, s.y0)) {
             s.stroke = STROKE_SCROLL;
-        }
-        /* In the open shade a vertical move closes it, a horizontal one drags the slider */
-        if (s.stroke == STROKE_SHADE && s.open0 >= SHADE_H - 1 && s.axis == 1 && slider_grab(s.x0, s.y0, true)) {
-            s.stroke = STROKE_SLIDER;
-            slider_drag(dx);
         }
         if (s.stroke == STROKE_SWITCHER && s.axis == 2) {
             card_close_finish();    /* a card still flying away goes now */
@@ -960,8 +990,14 @@ static void stroke_end(const cst9220_sample_t *hist, int i)
         if (s.moved) {
             s.open.target = vy > FLING_PX_S ? SHADE_H : vy < -FLING_PX_S ? 0 : s.open.x > SHADE_H / 2 ? SHADE_H : 0;
             s.open.v = vy;
-        } else if (tap && s.open.x >= SHADE_H - 1) {
-            scene_tap(scene_hit(s.shade, s.x0, s.y0));
+        } else if (tap && s.open0 >= 1.0f && s.open.target > 0) {
+            /* Open or still opening: a tap on a control works, a tap on empty glass closes it */
+            os_node_t *hit = scene_hit(s.shade, s.x0, s.y0);
+            if (hit) {
+                scene_tap(hit);
+            } else {
+                s.open.target = 0;      /* tap on empty glass closes it */
+            }
         } else if (tap && s.open0 < 1.0f) {
             /* A tap in the top edge zone is not a pull: it belongs to the app (header buttons) */
             app_tap(s.x0, s.y0);
@@ -1084,14 +1120,19 @@ static void events_update(void)
     while (bus_receive(&e)) {
         if (e.id == OS_EVT_SETTING_CHANGED) {
             if (!strcmp(e.key, OS_SETTING_WIFI)) {
-                tile_update(&s.wifi_tile, e.value);
+                cc_button_update(&s.wifi_btn, e.value);
                 bar_layout();
             } else if (!strcmp(e.key, OS_SETTING_BT)) {
-                tile_update(&s.bt_tile, e.value);
+                cc_button_update(&s.bt_btn, e.value);
+                bar_layout();
+            } else if (!strcmp(e.key, OS_SETTING_MIC)) {
+                cc_button_update(&s.mic_btn, e.value);
                 bar_layout();
             } else if (!strcmp(e.key, OS_SETTING_BRIGHTNESS)) {
                 co5300_set_brightness((uint8_t)e.value);
                 os_slider_set(s.bright, e.value);
+            } else if (!strcmp(e.key, OS_SETTING_VOLUME)) {
+                os_slider_set(s.volume, e.value);
             }
         } else if (e.id == OS_EVT_BATTERY) {
             bar_layout();
@@ -1199,8 +1240,9 @@ void shell_stats(char *buf, size_t len)
     int percent;
     bool charging;
     power_get(&percent, &charging);
-    snprintf(buf, len, "splash=%d shade=%d wifi=%ld bt=%ld app=%s running=%d switcher=%d cards=%d page=%d battery=%d bright=%ld",
+    snprintf(buf, len, "splash=%d shade=%d wifi=%ld bt=%ld mic=%ld volume=%ld app=%s running=%d switcher=%d cards=%d page=%d battery=%d bright=%ld",
              splash_active() ? 1 : 0, (int)lroundf(s.open.x), (long)os_setting_get(OS_SETTING_WIFI, 0), (long)os_setting_get(OS_SETTING_BT, 0),
+             (long)os_setting_get(OS_SETTING_MIC, 1), (long)os_setting_get(OS_SETTING_VOLUME, OS_VOLUME_DEFAULT),
              os_app_foreground()->id, s.nrun, s.sw_open ? 1 : 0, s.ncards, pager_first_page(), percent,
              (long)os_setting_get(OS_SETTING_BRIGHTNESS, OS_BRIGHTNESS_DEFAULT));
 }
@@ -1227,7 +1269,7 @@ void os_get_status(os_status_t *out)
 static void shell_build(void)
 {
     co5300_set_brightness((uint8_t)os_setting_get(OS_SETTING_BRIGHTNESS, OS_BRIGHTNESS_DEFAULT));
-    scene_set_glass(wallpaper_level(WALLPAPER_LEVELS));
+    scene_set_glass(wallpaper_level(WALLPAPER_LEVELS), wallpaper_raised());
     os_node_t *base = s.base;
     s.wallpaper = scene_image(base, 0, 0, W, H, WALLPAPER_W, WALLPAPER_H, wallpaper_level(0));
     s.app_layer = os_node_group(base, 0, 0);
@@ -1239,13 +1281,13 @@ static void shell_build(void)
     pager_set_owner(NULL);
     slider_set_owner(NULL);
     scroll_set_owner(NULL);
-    bar_create(base);
     os_node_rect(base, (W - 140) / 2, H - 11, 140, 5, 3, PX_WHITE);    /* home indicator */
     sw_create(base);
     s.tr_node = scene_image(base, 0, 0, W, H, W, H, s.full);
     os_node_set_visible(s.tr_node, false);
     s.tr_card = -1;
     shade_create(base);
+    bar_create(base);   /* over everything: the status bar stays visible on Control Center */
     s.built = true;
     ESP_LOGI(TAG, OS_NAME " %s started: %u apps, home %s, API v%d", esp_app_get_description()->version,
              (unsigned)s.napps, s.home->id, OS_API_VERSION);

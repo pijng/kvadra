@@ -54,7 +54,7 @@ struct os_node {
 
 static os_node_t s_root = { .kind = NODE_GROUP, .visible = true, .dirty = true, .opacity = 255 };
 static damage_t s_pending;      /* damage from destroyed nodes */
-static const uint16_t *s_glass; /* blurred wallpaper, 240x240 (scale 2) */
+static const uint16_t *s_glass[2]; /* blurred wallpaper 240x240 (scale 2): backdrop, raised */
 
 /* 4-bit coverage -> 0..32 blend alpha */
 static const uint8_t A4_TO_A32[16] = { 0, 2, 4, 6, 9, 11, 13, 15, 17, 19, 21, 23, 26, 28, 30, 32 };
@@ -80,9 +80,10 @@ os_node_t *scene_root(void)
     return &s_root;
 }
 
-void scene_set_glass(const uint16_t *pixels)
+void scene_set_glass(const uint16_t *backdrop, const uint16_t *raised)
 {
-    s_glass = pixels;
+    s_glass[0] = backdrop;
+    s_glass[1] = raised;
 }
 
 /* ---- tree ---- */
@@ -151,6 +152,15 @@ os_node_t *os_node_icon(os_node_t *parent, int x, int y, os_icon_t icon, os_colo
         n->w = asset_icons[n->icon].w;
         n->h = asset_icons[n->icon].h;
         n->color = color;
+    }
+    return n;
+}
+
+os_node_t *os_node_glass_raised(os_node_t *parent, int x, int y, int w, int h, int radius)
+{
+    os_node_t *n = os_node_glass(parent, x, y, w, h, radius);
+    if (n) {
+        n->icon = 1;    /* tone */
     }
     return n;
 }
@@ -364,6 +374,19 @@ static const asset_glyph_t *glyph(const asset_font_t *f, uint32_t cp)
         cp = '?';
     }
     return &f->glyphs[0];
+}
+
+int os_font_height(os_font_t font)
+{
+    const asset_font_t *f = &asset_fonts[font < OS_FONT_COUNT ? font : OS_FONT_BODY];
+    return f->ascent + f->descent;
+}
+
+void os_icon_size(os_icon_t icon, int *w, int *h)
+{
+    const asset_icon_t *ic = &asset_icons[icon < OS_ICON_COUNT ? icon : 0];
+    *w = ic->w;
+    *h = ic->h;
 }
 
 int os_text_width(os_font_t font, const char *s)
@@ -755,7 +778,8 @@ static void draw_image(const band_t *b, const os_node_t *n, const render_ctx_t *
 
 static void draw_glass(const band_t *b, const os_node_t *n, const render_ctx_t *ctx)
 {
-    if (!s_glass) {
+    const uint16_t *glass = s_glass[n->icon ? 1 : 0];
+    if (!glass) {
         return;
     }
     const uint32_t a = alpha32(n->opacity);
@@ -763,7 +787,7 @@ static void draw_glass(const band_t *b, const os_node_t *n, const render_ctx_t *
         int xs, xe;
         uint32_t ea;
         round_row(n, py, &xs, &xe, &ea);
-        const uint16_t *src = s_glass + (size_t)(py >> 1) * (W / 2);
+        const uint16_t *src = glass + (size_t)(py >> 1) * (W / 2);
         if (ea) {
             ea = ea * a / 32;
             if (xs - 1 >= b->xs && xs - 1 < b->xe) {

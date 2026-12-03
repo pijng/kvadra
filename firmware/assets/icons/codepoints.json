@@ -1,0 +1,53 @@
+{
+ "regular": {
+  "wifi-high": 58602,
+  "bluetooth": 57562,
+  "microphone": 58150,
+  "microphone-slash": 58152,
+  "sun": 58482,
+  "sun-dim": 58484,
+  "speaker-high": 58442,
+  "speaker-low": 58444,
+  "speaker-none": 58446,
+  "gear-six": 57970,
+  "cpu": 58896,
+  "lightning": 58078,
+  "caret-left": 57656,
+  "squares-four": 58468,
+  "moon": 58160
+ },
+ "fill": {
+  "wifi-high": 58602,
+  "bluetooth": 57562,
+  "microphone": 58150,
+  "microphone-slash": 58152,
+  "sun": 58482,
+  "sun-dim": 58484,
+  "speaker-high": 58442,
+  "speaker-low": 58444,
+  "speaker-none": 58446,
+  "gear-six": 57970,
+  "cpu": 58896,
+  "lightning": 58078,
+  "caret-left": 57656,
+  "squares-four": 58468,
+  "moon": 58160
+ },
+ "bold": {
+  "wifi-high": 58602,
+  "bluetooth": 57562,
+  "microphone": 58150,
+  "microphone-slash": 58152,
+  "sun": 58482,
+  "sun-dim": 58484,
+  "speaker-high": 58442,
+  "speaker-low": 58444,
+  "speaker-none": 58446,
+  "gear-six": 57970,
+  "cpu": 58896,
+  "lightning": 58078,
+  "caret-left": 57656,
+  "squares-four": 58468,
+  "moon": 58160
+ }
+}

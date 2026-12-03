@@ -63,6 +63,16 @@ New touch-driven widgets: add a `STROKE_*` kind, a `*_grab(x, y)` at stroke star
 3. Values set from outside must not fight the finger (ignore while active).
 4. Use it in a system app, add a smoke step with exact coordinates read from a screenshot.
 
+## Design tokens
+
+Tokens live in `os/include/os.h` (`OS_COLOR_*`, `OS_SPACE_*`, `OS_MARGIN`, `OS_RADIUS_*`,
+`OS_TOUCH_MIN`); `apps/ui_kit.h` maps them for system apps and has the row/group/switch helpers
+(`kit_screen`, `kit_caption`, `kit_group`, `kit_value_row`, `kit_switch`). Never hard-code a colour
+or size that a token covers; greys must be exact in RGB565 (see GUIDELINES).
+
+Control Center (shade) = full-screen glass with `os_node_glass_raised` buttons (accent disc when
+on) and `os_node_slider_fill` sliders; geometry in shell.c `CC_*`.
+
 ## iOS style rules (ui_kit.h)
 
 The full rules live in `docs/GUIDELINES.md` (Russian) — read it before UI work and add new

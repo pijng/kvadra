@@ -2,11 +2,13 @@
 """Generate the system fonts and icons as C data (4-bit alpha masks).
 
 Fonts: Golos Text (SIL OFL, firmware/assets/fonts) rendered by FreeType at fixed sizes and
-weights; Latin, Cyrillic and a few typographic symbols. Icons: drawn here at 4x and downsampled.
+weights; Latin, Cyrillic and a few typographic symbols. Icons: Phosphor (MIT, firmware/assets/icons)
+glyphs and a few drawn shapes, rendered at 4x and downsampled.
 
 Usage: emulator/.venv/bin/python tools/gen_assets.py   (needs Pillow)
 Writes firmware/components/os/include/os_assets.h and firmware/components/os/assets.c.
 """
+import json
 import os
 
 from PIL import Image, ImageDraw, ImageFont
@@ -16,13 +18,15 @@ FONT = os.path.join(ROOT, "firmware/assets/fonts/GolosText.ttf")
 OUT_H = os.path.join(ROOT, "firmware/components/os/include/os_assets.h")
 OUT_C = os.path.join(ROOT, "firmware/components/os/assets.c")
 
-# (enum name, pixel size, weight)
+# (enum name, pixel size, weight). Sized for a desk gadget read from 50–70 cm (and in the hand):
+# about 1.4x the iOS phone sizes measured in millimetres on this 315 ppi panel.
 FONTS = [
-    ("OS_FONT_CAPTION", 15, 500),   # icon labels, small print
-    ("OS_FONT_BODY", 19, 400),      # text
-    ("OS_FONT_HEADLINE", 19, 600),  # status bar, buttons, list titles
-    ("OS_FONT_TITLE", 28, 700),     # screen titles
-    ("OS_FONT_LARGE", 48, 600),     # big numbers
+    ("OS_FONT_CAPTION", 20, 500),   # section captions, small print, icon labels
+    ("OS_FONT_STATUS", 22, 600),    # status bar
+    ("OS_FONT_BODY", 26, 400),      # text, row labels, values
+    ("OS_FONT_HEADLINE", 26, 600),  # buttons, "‹ Назад", compact titles
+    ("OS_FONT_TITLE", 38, 700),     # large screen titles
+    ("OS_FONT_LARGE", 64, 600),     # big numbers
 ]
 
 CHARSET = ([chr(c) for c in range(0x20, 0x7F)] + [chr(c) for c in range(0x410, 0x450)] +
@@ -78,85 +82,62 @@ def render_font(size, weight):
 
 # ---- icons: (name, width, height, draw(d, scale)) drawn white on black at SS x ----
 
-def icon_wifi(d, s):
-    w, h = 22 * s, 16 * s
-    cx, cy = w / 2, h - 1.5 * s
-    for r, start in ((15 * s, 0), (10 * s, 1), (5.2 * s, 2)):
-        wd = int(2.6 * s)
-        d.arc([cx - r, cy - r, cx + r, cy + r], 225, 315, fill=255, width=wd)
-    d.ellipse([cx - 2 * s, cy - 2 * s, cx + 2 * s, cy + 2 * s], fill=255)
+# Phosphor icons (MIT, firmware/assets/icons): the font glyph centred in a size x size box
+PHOSPHOR = {
+    "regular": os.path.join(ROOT, "firmware/assets/icons/Phosphor.ttf"),
+    "bold": os.path.join(ROOT, "firmware/assets/icons/Phosphor-Bold.ttf"),
+    "fill": os.path.join(ROOT, "firmware/assets/icons/Phosphor-Fill.ttf"),
+}
+PHOSPHOR_CP = json.load(open(os.path.join(ROOT, "firmware/assets/icons/codepoints.json")))
 
 
-def icon_bt(d, s):
-    w, h = 12 * s, 18 * s
-    x0, x1, xm = 1.5 * s, w - 1.5 * s, w / 2 - 0.5 * s
-    pts = [(x0, 5 * s), (x1, 13 * s), (xm, 17 * s), (xm, 1 * s), (x1, 5 * s), (x0, 13 * s)]
-    d.line(pts, fill=255, width=int(1.9 * s), joint="curve")
-
-
-def icon_battery(d, s):
-    # Outline 25x13 plus a cap; the level is drawn by the system inside (x 3..22, y 3..10)
-    d.rounded_rectangle([0.5 * s, 0.5 * s, 25 * s - 0.5 * s, 13 * s - 0.5 * s], radius=3.5 * s, outline=255,
-                        width=int(1.3 * s))
-    d.rounded_rectangle([26.2 * s, 4.5 * s, 28 * s, 8.5 * s], radius=1 * s, fill=255)
-
-
-def icon_bolt(d, s):
-    d.polygon([(6 * s, 0), (0.5 * s, 7 * s), (4 * s, 7 * s), (3 * s, 12 * s), (8.5 * s, 4.8 * s),
-               (5 * s, 4.8 * s)], fill=255)
-
-
-def icon_sun(size, ray_len, ray_w, core):
-    def draw(d, s):
-        import math
-        c = size * s / 2
-        r0, r1 = (core + 2.2) * s, (core + 2.2 + ray_len) * s
-        for i in range(8):
-            a = 2 * math.pi * i / 8
-            d.line([(c + r0 * math.cos(a), c + r0 * math.sin(a)), (c + r1 * math.cos(a), c + r1 * math.sin(a))],
-                   fill=255, width=int(ray_w * s))
-        d.ellipse([c - core * s, c - core * s, c + core * s, c + core * s], fill=255)
+def phosphor(name, style="fill", scale=1.0):
+    """Draw function for a Phosphor glyph filling `scale` of the box"""
+    def draw(d, s, w, h):
+        size = int(min(w, h) * s * scale)
+        f = ImageFont.truetype(PHOSPHOR[style], size)
+        ch = chr(PHOSPHOR_CP[style][name])
+        x0, y0, x1, y1 = f.getbbox(ch)
+        d.text(((w * s - (x1 - x0)) / 2 - x0, (h * s - (y1 - y0)) / 2 - y0), ch, font=f, fill=255)
     return draw
 
 
-def icon_gear(d, s):
-    import math
-    c = 28 * s
-    teeth, r_out, r_in = 8, 24 * s, 19 * s
-    pts = []
-    for i in range(teeth * 4):
-        a = 2 * math.pi * i / (teeth * 4)
-        r = r_out if i % 4 in (0, 1) else r_in
-        pts.append((c + r * math.cos(a), c + r * math.sin(a)))
-    d.polygon(pts, fill=255)
-    d.ellipse([c - 8 * s, c - 8 * s, c + 8 * s, c + 8 * s], fill=0)
-
-
-def icon_chip(d, s):
-    d.rounded_rectangle([14 * s, 14 * s, 42 * s, 42 * s], radius=5 * s, outline=255, width=int(3.5 * s))
-    d.rounded_rectangle([22 * s, 22 * s, 34 * s, 34 * s], radius=2 * s, fill=255)
-    for i in range(3):
-        p = (20 + 8 * i) * s
-        for a, b in (((p, 6 * s), (p, 14 * s)), ((p, 42 * s), (p, 50 * s)),
-                     ((6 * s, p), (14 * s, p)), ((42 * s, p), (50 * s, p))):
-            d.line([a, b], fill=255, width=int(3 * s))
+def icon_battery(d, s, w, h):
+    # Outline 30x14 plus a cap; the level is drawn by the system inside (x 3..27, y 3..11)
+    d.rounded_rectangle([0.5 * s, 0.5 * s, 30 * s - 0.5 * s, 14 * s - 0.5 * s], radius=4 * s, outline=255,
+                        width=int(1.4 * s))
+    d.rounded_rectangle([31.2 * s, 4.5 * s, 33 * s, 9.5 * s], radius=1 * s, fill=255)
 
 
 ICONS = [
-    ("OS_ICON_WIFI", 22, 16, icon_wifi),
-    ("OS_ICON_BLUETOOTH", 12, 18, icon_bt),
-    ("OS_ICON_BATTERY", 29, 13, icon_battery),
-    ("OS_ICON_BOLT", 9, 12, icon_bolt),
-    ("OS_ICON_GEAR", 56, 56, icon_gear),
-    ("OS_ICON_CHIP", 56, 56, icon_chip),
-    ("OS_ICON_SUN_SMALL", 18, 18, icon_sun(18, 2.2, 1.6, 3.6)),
-    ("OS_ICON_SUN_LARGE", 26, 26, icon_sun(26, 3.6, 2.0, 5.4)),
+    # status bar
+    ("OS_ICON_STATUS_WIFI", 26, 26, phosphor("wifi-high", "bold")),
+    ("OS_ICON_STATUS_BT", 24, 24, phosphor("bluetooth", "bold")),
+    ("OS_ICON_STATUS_MIC_OFF", 24, 24, phosphor("microphone-slash")),
+    ("OS_ICON_BATTERY", 33, 14, icon_battery),
+    ("OS_ICON_BOLT", 16, 16, phosphor("lightning")),
+    # control center buttons and sliders
+    ("OS_ICON_WIFI", 36, 36, phosphor("wifi-high", "bold")),
+    ("OS_ICON_BLUETOOTH", 36, 36, phosphor("bluetooth", "bold")),
+    ("OS_ICON_MIC", 36, 36, phosphor("microphone")),
+    ("OS_ICON_MIC_OFF", 36, 36, phosphor("microphone-slash")),
+    ("OS_ICON_SUN", 34, 34, phosphor("sun")),
+    ("OS_ICON_SPEAKER", 34, 34, phosphor("speaker-high")),
+    # settings rows
+    ("OS_ICON_SUN_SMALL", 24, 24, phosphor("sun-dim")),
+    ("OS_ICON_SUN_LARGE", 30, 30, phosphor("sun")),
+    ("OS_ICON_SPEAKER_SMALL", 24, 24, phosphor("speaker-low")),
+    ("OS_ICON_SPEAKER_LARGE", 30, 30, phosphor("speaker-high")),
+    ("OS_ICON_BACK", 28, 28, phosphor("caret-left", "bold", 0.9)),
+    # app icons (on a 112 px tile)
+    ("OS_ICON_GEAR", 64, 64, phosphor("gear-six")),
+    ("OS_ICON_CHIP", 64, 64, phosphor("cpu")),
 ]
 
 
 def render_icon(w, h, draw):
     img = Image.new("L", (w * SS, h * SS), 0)
-    draw(ImageDraw.Draw(img), SS)
+    draw(ImageDraw.Draw(img), SS, w, h)
     return a4(img.resize((w, h), Image.LANCZOS))
 
 
