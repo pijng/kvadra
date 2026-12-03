@@ -141,6 +141,10 @@ static struct {
     spring_t scroll;            /* strip offset, px */
     spring_t card_y;            /* vertical offset of card `card_drag` */
     int card_drag;
+    bool sw_from_app;           /* opened by pulling an app: its own card (0) does not slide in */
+    int card_closing;           /* card flying off the top before its app is closed, -1: none */
+    spring_t gap;               /* cards from card_closing_gap_from on are shifted right by this, to 0 */
+    int card_closing_gap_from;
 
     /* app transition: the app's picture flying between full screen, its icon and its card */
     uint16_t *full;             /* full-size picture of the app in transition */
@@ -414,10 +418,22 @@ static float sw_slide(void)
     return roundf(out * (W - (W - CARD_W) / 2 + s.scroll.x));
 }
 
-/* Where card i is drawn now (including the slide-in) */
+/*
+ * Horizontal offset of card i within the strip: the slide-in and the gap left by a closed card.
+ * The pulled app's own card (0) stays put while the switcher comes in (the picture in the finger
+ * lands on it), but goes out to the side with the others when it closes.
+ */
+static int card_dx(int i)
+{
+    const bool pinned = s.sw_from_app && i == 0 && (s.sw_open || s.pulling);
+    const int slide = pinned ? 0 : (int)sw_slide();
+    return slide + (i >= s.card_closing_gap_from ? (int)lroundf(s.gap.x) : 0);
+}
+
+/* Where card i is drawn now */
 static trect_t card_rect(int i)
 {
-    return (trect_t){ W / 2 + i * CARD_STEP - roundf(s.scroll.x) + sw_slide(), CARD_Y + CARD_H / 2, CARD_W };
+    return (trect_t){ W / 2 + i * CARD_STEP - roundf(s.scroll.x) + card_dx(i), CARD_Y + CARD_H / 2, CARD_W };
 }
 
 void os_app_set_icon_node(const os_app_t *app, os_node_t *node)
@@ -679,10 +695,14 @@ static void switcher_close(void)
     s.sw_p.target = 0;
 }
 
+static void card_close_finish(void);
+
 static void switcher_hide_now(void)
 {
+    card_close_finish();
     s.sw_open = false;
     s.sw_shown = false;
+    s.sw_from_app = false;
     s.sw_p = (spring_t){ 0 };
     os_node_set_visible(s.sw, false);
     scene_image_set(s.wallpaper, wallpaper_level(0), WALLPAPER_W, WALLPAPER_H);
@@ -699,9 +719,27 @@ static void switcher_place(void)
     const float f = fmaxf(0.0f, fminf(1.0f, s.sw_p.x / TR_ONE));
     scene_image_set(s.wallpaper, wallpaper_level((int)lroundf(f * WALLPAPER_LEVELS)), WALLPAPER_W, WALLPAPER_H);
     os_node_set_opacity(s.home_root, (uint8_t)lroundf(255.0f * fmaxf(0.0f, 1.0f - f / 0.6f)));
-    const int slide_x = (int)sw_slide();
-    os_node_set_pos(s.sw_strip, -(int)lroundf(s.scroll.x) + slide_x, 0);
-    os_node_set_pos(s.sw_empty, W / 2 + slide_x, H / 2 - 12);
+    os_node_set_pos(s.sw_strip, -(int)lroundf(s.scroll.x), 0);
+    os_node_set_pos(s.sw_empty, W / 2 + (int)sw_slide(), H / 2 - 12);
+    for (int i = 0; i < s.ncards; i++) {
+        const int y = i == s.card_drag || i == s.card_closing ? (int)lroundf(s.card_y.x) : 0;
+        os_node_set_pos(s.card[i], (W - CARD_W) / 2 + i * CARD_STEP + card_dx(i), y);
+    }
+}
+
+/* The card has flown off the top: close its app, the cards to the right close the gap */
+static void card_close_finish(void)
+{
+    const int c = s.card_closing;
+    if (c < 0) {
+        return;
+    }
+    s.card_closing = -1;
+    close_app(s.order[c]);
+    switcher_build();
+    s.card_closing_gap_from = c;
+    s.gap = (spring_t){ CARD_STEP, 0, 0 };
+    s.card_y = (spring_t){ 0 };
 }
 
 static void switcher_step(float dt)
@@ -715,12 +753,17 @@ static void switcher_step(float dt)
     if (!(s.stroke == STROKE_SWITCHER && s.axis == 1)) {
         spring_step(&s.scroll, dt);
     }
-    if (!(s.down && s.stroke == STROKE_SWITCHER && s.axis == 2)) {
+    if (s.card_closing >= 0) {
+        /* Keeps the flick's speed, never slower than ~1500 px/s */
+        s.card_y.v = fminf(s.card_y.v, -1500.0f);
+        s.card_y.x += s.card_y.v * dt;
+        if (s.card_y.x < -(CARD_Y + CARD_H + 40)) {
+            card_close_finish();
+        }
+    } else if (!(s.down && s.stroke == STROKE_SWITCHER && s.axis == 2)) {
         spring_step(&s.card_y, dt);
     }
-    for (int i = 0; i < s.ncards; i++) {
-        os_node_set_pos(s.card[i], (W - CARD_W) / 2 + i * CARD_STEP, i == s.card_drag ? (int)lroundf(s.card_y.x) : 0);
-    }
+    spring_step(&s.gap, dt);
     switcher_place();
     /* The last 4% of the fade-out is invisible (cards are gone, the blur is one step): end it */
     if (!s.sw_open && !s.pulling && s.sw_p.x <= TR_ONE * 0.04f) {
@@ -732,7 +775,7 @@ static void switcher_step(float dt)
 static int card_at(int x, int y)
 {
     for (int i = 0; i < s.ncards; i++) {
-        const int cx = (W - CARD_W) / 2 + i * CARD_STEP - (int)lroundf(s.scroll.x);
+        const int cx = (W - CARD_W) / 2 + i * CARD_STEP - (int)lroundf(s.scroll.x) + card_dx(i);
         if (x >= cx && x < cx + CARD_W && y >= CARD_Y && y < CARD_Y + CARD_H) {
             return i;
         }
@@ -748,6 +791,8 @@ static void sw_create(os_node_t *parent)
     s.sw_empty = os_node_text(s.sw, W / 2, H / 2 - 12, OS_FONT_BODY, OS_ALIGN_CENTER, PX_DIM, "Нет открытых приложений");
     os_node_set_visible(s.sw, false);
     s.card_drag = -1;
+    s.card_closing = -1;
+    s.card_closing_gap_from = MAX_RUNNING;
 }
 
 /* ---- touch ---- */
@@ -834,6 +879,7 @@ static void stroke_move(const cst9220_sample_t *p)
             slider_drag(dx);
         }
         if (s.stroke == STROKE_SWITCHER && s.axis == 2) {
+            card_close_finish();    /* a card still flying away goes now */
             s.card_drag = card_at(s.x0, s.y0);
             s.card_y = (spring_t){ 0 };
         }
@@ -852,6 +898,7 @@ static void stroke_move(const cst9220_sample_t *p)
             switcher_show();
             if (s.pull_from && s.ncards) {
                 s.tr_card = 0;      /* the app's own card is the picture in the finger */
+                s.sw_from_app = true;
                 os_node_set_visible(s.card[0], false);
             }
         }
@@ -986,10 +1033,12 @@ static void stroke_end(const cst9220_sample_t *hist, int i)
             s.scroll.v = -vx;
         } else if (s.card_drag >= 0) {
             if (-s.card_y.x > CLOSE_DISTANCE || vy < -CLOSE_FLICK_PX_S) {
-                close_app(s.order[s.card_drag]);
-                switcher_build();
+                /* Off the top, then the app closes (switcher_step) */
+                s.card_closing = s.card_drag;
+                s.card_y.v = vy < 0 ? vy : 0;
+            } else {
+                s.card_y.target = 0;
             }
-            s.card_y.target = 0;
         }
         break;
     default:

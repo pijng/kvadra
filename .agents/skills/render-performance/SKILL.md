@@ -34,7 +34,13 @@ tracking (only changed rows are sent) is what makes most frames cheap — protec
 
 - **No full-screen per-pixel blending per frame.** Alternatives already in the renderer:
   - a translucent rect over the whole band (scrim) is applied as a tint to the colours of the
-    nodes under it (`find_layers` → `ctx->tint`), not per pixel;
+    nodes under it (`find_layers` → `ctx->tint`), not per pixel: per-channel tables with 8-bit
+    alpha and 4x4 ordered dither baked in (`tint_get`, 16 phases, cached per core per frame);
+    solid colours use the rounding phase, pictures the dither phase of their (source) pixel.
+    Generic `blend()` has only 32 alpha levels — fine for small things, steps and bands when
+    animated over large areas;
+  - pixel-doubled images: the second screen row of a source row is a `memcpy` of the first
+    (tint and dither are per source pixel), halving the work under a scrim;
   - an opaque node covering the band skips everything under it (`skip_until`);
   - blur/crossfade of static pictures: **precompute** steps (`wallpaper_level(k)`, 17 levels from
     sharp to glass) and copy the needed one;

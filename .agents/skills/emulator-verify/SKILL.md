@@ -46,8 +46,12 @@ Then `read /tmp/amoled216-capture/sheet.png` (contact sheet) or single `NN_name.
   touch scan and the firmware sees a tap.
 - A frame shot during a panel write can look skewed for one frame — compare neighbours before
   calling it a bug.
-- Shimmer/jitter check: compute per-frame mean pixel difference between consecutive frames
-  (PIL `ImageChops.difference`) — a long tail of small non-zero diffs = visible jitter.
+- Steps: `shot:NAME` waits until the UI settles and prints STATS; `now:NAME` shoots at once;
+  `frames:NAME:MS:N` = N shots MS ms (guest time) apart; `wait:MS`.
+- Separate independent gestures with `shot:`: a tap followed at once by a swipe lands the swipe
+  in the middle of the opening transition.
+- Boot shows a splash first; the tools wait for `splash=0` in STATS (`--splash` captures it).
+- Motion problems (jitter, hooks, bounces): measure per-frame positions — see `animation-debug`.
 
 ## Control socket (`help` lists all)
 

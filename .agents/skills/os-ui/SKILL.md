@@ -17,7 +17,7 @@ App callbacks run one at a time on the UI task — no locking in apps.
 | `os/scene.c`                                                | nodes (group, rect, text, icon, image, glass), damage, renderer, hit test |
 | `os/shell.c`                                                | system UI + gestures + app lifecycle + transitions; `os_start()`          |
 | `os/frame.c`                                                | frame loop, scan pacing, 2-core bands, snapshots, STATS line              |
-| `os/pager.c`, `os/slider.c`                                 | system widgets with their own touch handling                              |
+| `os/pager.c`, `os/slider.c`, `os/scroll.c` | system widgets with their own touch handling (scroll uses clipping groups: `scene_set_clip`) |
 | `os/wallpaper.c`                                            | generated wallpaper + precomputed blur levels                             |
 | `os/bus.c`, `settings.c`, `storage.c`, `clock.c`, `power.c` | services                                                                  |
 | `apps/*.c`, `apps/ui_kit.h`                                 | system apps (launcher, Настройки, Система) and their shared look          |
@@ -34,10 +34,23 @@ App callbacks run one at a time on the UI task — no locking in apps.
 - `os_app_launch(id)`, `os_app_home()` take effect after the current callback.
 - Home screen must call `os_app_set_icon_node(app, icon)` so apps open from / shrink into icons.
 
+## Boot and screens
+
+- Boot: `os_start` starts frames at once with the splash (`splash_create`), then brings up
+  storage/clock/wallpaper/power; the UI task builds the shell (`shell_build`) when
+  `services_ready`, and the splash fades out over it. Touches are ignored during the splash.
+- App screens: `kit_screen(root, title)` returns the **page** to build on (inside a scroll
+  view, screen coordinates at offset 0) with a fixed "‹ Назад" header and a compact title that
+  fades in (`os_scroll_link_opacity`). Long content just goes below; the height is measured.
+- Widgets with per-frame logic (scroll, pager, slider) must skip nodes that are not shown:
+  hidden apps have empty geometry and would reset their state.
+
 ## Gestures (shell.c `stroke_start/move/end`)
 
 Priority at touch-down: open shade → switcher → top edge (shade, 40 px) → bottom edge (home, 28 px)
-→ left edge in an app (back, 20 px) → slider under finger → app (tap / pager on horizontal move).
+→ left edge in an app (back, 20 px) → slider under finger → app (tap; first move decides:
+horizontal → pager, vertical → scroll). In the open shade: vertical closes it, horizontal drags
+the brightness slider. A touch on a coasting scroll only stops it (no tap).
 New touch-driven widgets: add a `STROKE_*` kind, a `*_grab(x, y)` at stroke start or first move,
 `*_drag`, `*_release`; register owner with the app root (`*_set_owner` around `create`,
 `*_release_owner` on close) — copy `slider.c`/`pager.c`.
@@ -63,6 +76,12 @@ decisions there. Short version:
   (others need `tools/gen_assets.py` — see `assets`).
 - Motion: springs, things move from where the user expects (icon ↔ app, cards from the side),
   follow the finger during gestures, no instant pops; end animations crisply (no slow tails).
+
+## Motion
+
+Every visible change is an animation; debug motion by measuring frames — see `animation-debug`.
+Mode flags that change how things move are tied to state (opening/closing), not to the end of
+another animation.
 
 ## Done means
 

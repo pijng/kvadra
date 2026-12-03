@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "assets.h"
+#include "esp_cpu.h"
 #include "esp_heap_caps.h"
 #include "os_internal.h"
 
@@ -518,20 +519,85 @@ static void fill_span(uint16_t *row, int xs, int xe, uint16_t color)
 }
 
 /*
- * Per-band drawing state. A translucent rectangle over the whole band (a scrim) is the same
- * affine map for every pixel under it, so instead of blending each pixel it is applied once to
- * the colour of each node drawn before it (images and glass: per pixel, as they are copied).
+ * The scrim (a translucent rect over the whole band) is the same affine map for every pixel
+ * under it, so it is not blended per pixel at draw time: it maps colours. The map is kept as
+ * per-channel tables with 8-bit alpha and 4 fractional bits (out * 16): solid colours (fills,
+ * text) are rounded, pictures (wallpaper, glass, app snapshots) get an ordered dither on the
+ * fraction, so a darkening fades smoothly in time and leaves no bands on gradients.
  */
+/*
+ * Tables per dither phase (16 = 4x4 positions): each entry is the output channel already in its
+ * place in a panel-order pixel, so a tinted pixel is three field lookups ORed together. Built
+ * once per frame per core (only when the tint changes), ~2000 entries.
+ */
+#define TINT_ROUND 1                /* the phase whose threshold is 8: plain rounding */
+typedef struct {
+    bool valid;
+    uint16_t color;
+    uint8_t opacity;
+    uint16_t r[16][32], g[16][64], b[16][32];
+} tint_lut_t;
+
 typedef struct {
     const os_node_t *skip_until;    /* covered by an opaque node: draw nothing before it */
     const os_node_t *tint;          /* the scrim, while nodes under it are being drawn */
-    uint32_t tint_a;
+    const tint_lut_t *lut;
     uint32_t fade;                  /* opacity of the enclosing groups, 0..32 */
 } render_ctx_t;
 
+/* 4x4 ordered dither thresholds 0..15; phase = (y & 3) * 4 + (x & 3) */
+static const uint8_t BAYER4[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+
+static tint_lut_t s_tint[2];        /* one per core: the two halves of a band render at once */
+
+static inline uint16_t swap16(uint32_t v)
+{
+    return (uint16_t)(((v >> 8) & 0xFF) | ((v & 0xFF) << 8));
+}
+
+static const tint_lut_t *tint_get(uint16_t color, uint8_t opacity)
+{
+    tint_lut_t *t = &s_tint[esp_cpu_get_core_id() & 1];
+    if (t->valid && t->color == color && t->opacity == opacity) {
+        return t;
+    }
+    const uint32_t c = swap16(color), a = opacity, ia = 255 - opacity;
+    const uint32_t tr = c >> 11, tg = (c >> 5) & 0x3F, tb = c & 0x1F;
+    for (uint32_t v = 0; v < 64; v++) {
+        /* Output in 1/16 steps, then + threshold and floor per phase */
+        const uint32_t g16 = (v * ia * 16 + tg * a * 16 + 127) / 255;
+        const uint32_t r16 = (v * ia * 16 + tr * a * 16 + 127) / 255;
+        const uint32_t b16 = (v * ia * 16 + tb * a * 16 + 127) / 255;
+        for (int ph = 0; ph < 16; ph++) {
+            const uint32_t d = BAYER4[ph];
+            t->g[ph][v] = swap16(((g16 + d) >> 4) << 5);
+            if (v < 32) {
+                t->r[ph][v] = swap16(((r16 + d) >> 4) << 11);
+                t->b[ph][v] = swap16((b16 + d) >> 4);
+            }
+        }
+    }
+    t->color = color;
+    t->opacity = opacity;
+    t->valid = true;
+    return t;
+}
+
+/* Panel-order pixel p = (r5 g3hi | g3lo b5) bytes swapped: fields read straight from p */
+static inline uint16_t tint_lut(const tint_lut_t *t, uint32_t p, uint32_t ph)
+{
+    return t->r[ph][(p >> 3) & 0x1F] | t->g[ph][((p & 7) << 3) | ((p >> 13) & 7)] | t->b[ph][(p >> 8) & 0x1F];
+}
+
 static uint16_t tinted(const render_ctx_t *ctx, uint16_t color)
 {
-    return ctx->tint ? blend(color, ctx->tint->color, ctx->tint_a) : color;
+    return ctx->tint ? tint_lut(ctx->lut, color, TINT_ROUND) : color;
+}
+
+/* A picture pixel at screen (x, y) under the tint */
+static inline uint16_t tinted_at(const render_ctx_t *ctx, uint16_t p, int x, int y)
+{
+    return ctx->tint ? tint_lut(ctx->lut, p, (uint32_t)((y & 3) << 2 | (x & 3))) : p;
 }
 
 /*
@@ -595,41 +661,30 @@ static void draw_rect(const band_t *b, const os_node_t *n, const render_ctx_t *c
     }
 }
 
-/* Blend towards a fixed colour: sa = spread(colour) * a, ia = 32 - a precomputed */
-static inline uint16_t tint_px(uint16_t p, uint32_t sa, uint32_t ia)
-{
-    uint32_t d = (uint16_t)((p >> 8) | (p << 8));
-    d = (d | d << 16) & 0x07E0F81F;
-    const uint32_t m = ((d * ia + sa) >> 5) & 0x07E0F81F;
-    const uint16_t c = (uint16_t)(m | m >> 16);
-    return (uint16_t)((c >> 8) | (c << 8));
-}
-
 /*
  * Copy a scale-2 source (one source pixel per two screen pixels) for screen columns [xs, xe):
- * one read (and one tint) per source pixel, one 32-bit store per pair
+ * one read (and one tint) per source pixel, one 32-bit store per pair. sy: source row (dither).
  */
-static void copy_doubled(uint16_t *row, const uint16_t *src_row, int sx0, int xs, int xe, const render_ctx_t *ctx)
+static void copy_doubled(uint16_t *row, const uint16_t *src_row, int sx0, int xs, int xe, int sy,
+                         const render_ctx_t *ctx)
 {
-    uint32_t sa = 0, ia = 32;
-    if (ctx->tint) {
-        const uint32_t s = (uint16_t)((ctx->tint->color >> 8) | (ctx->tint->color << 8));
-        sa = ((s | s << 16) & 0x07E0F81F) * ctx->tint_a;
-        ia = 32 - ctx->tint_a;
-    }
+    const uint32_t rp = (uint32_t)(sy & 3) << 2;     /* dither phase row (source coordinates) */
+    const tint_lut_t *t = ctx->lut;
     int i = xs;
     if (i < xe && (i & 1)) {
-        row[i] = tint_px(src_row[(i - sx0) >> 1], sa, ia);
+        const int sx = (i - sx0) >> 1;
+        row[i] = ctx->tint ? tint_lut(t, src_row[sx], rp | (sx & 3)) : src_row[sx];
         i++;
     }
     if (!((i - sx0) & 1)) {
         /* Pairs line up with source pixels (sx0 even): whole 32-bit stores */
-        const uint16_t *s = src_row + ((i - sx0) >> 1);
+        const int sx_first = (i - sx0) >> 1;
+        const uint16_t *s = src_row + sx_first;
         uint32_t *d = (uint32_t *)(row + i);
         const int pairs = (xe - i) >> 1;
         if (ctx->tint) {
             for (int k = 0; k < pairs; k++) {
-                const uint32_t p = tint_px(s[k], sa, ia);
+                const uint32_t p = tint_lut(t, s[k], rp | ((sx_first + k) & 3));
                 d[k] = p | p << 16;
             }
         } else {
@@ -641,8 +696,8 @@ static void copy_doubled(uint16_t *row, const uint16_t *src_row, int sx0, int xs
         i += pairs * 2;
     }
     for (; i < xe; i++) {
-        const uint16_t p = src_row[(i - sx0) >> 1];
-        row[i] = ctx->tint ? tint_px(p, sa, ia) : p;
+        const int sx = (i - sx0) >> 1;
+        row[i] = ctx->tint ? tint_lut(t, src_row[sx], rp | (sx & 3)) : src_row[sx];
     }
 }
 
@@ -654,8 +709,15 @@ static void draw_image(const band_t *b, const os_node_t *n, const render_ctx_t *
     if (n->w == 2 * n->sw && n->h == 2 * n->sh && !n->radius) {
         /* Pixel doubling (wallpaper): the fast path */
         const int xs = n->ax < b->xs ? b->xs : n->ax, xe = n->ax + n->w > b->xe ? b->xe : n->ax + n->w;
+        const int first = n->ay < b->y0 ? b->y0 : n->ay;
         FOR_ROWS(b, n, py, row) {
-            copy_doubled(row, n->pixels + (size_t)((py - n->ay) >> 1) * n->sw, n->ax, xs, xe, ctx);
+            const int sy = (py - n->ay) >> 1;
+            if (((py - n->ay) & 1) && py > first) {
+                /* The second screen row of a source row is the same (tint and dither included) */
+                memcpy(row + xs, row - W + xs, (size_t)(xe - xs) * 2);
+                continue;
+            }
+            copy_doubled(row, n->pixels + (size_t)sy * n->sw, n->ax, xs, xe, sy, ctx);
         }
         return;
     }
@@ -666,7 +728,7 @@ static void draw_image(const band_t *b, const os_node_t *n, const render_ctx_t *
         uint32_t ea;
         round_row(n, py, &xs, &xe, &ea);
         const uint16_t *src = n->pixels + (size_t)((py - n->ay) * n->sh / n->h) * n->sw;
-#define SRC_AT(x) tinted(ctx, src[(((uint32_t)((x) - n->ax)) * step) >> 16])
+#define SRC_AT(x) tinted_at(ctx, src[(((uint32_t)((x) - n->ax)) * step) >> 16], (x), py)
         if (ea) {
             if (xs - 1 >= b->xs && xs - 1 < b->xe && xs - 1 >= n->ax) {
                 row[xs - 1] = blend(row[xs - 1], SRC_AT(xs - 1), ea);
@@ -705,21 +767,21 @@ static void draw_glass(const band_t *b, const os_node_t *n, const render_ctx_t *
         if (ea) {
             ea = ea * a / 32;
             if (xs - 1 >= b->xs && xs - 1 < b->xe) {
-                row[xs - 1] = blend(row[xs - 1], tinted(ctx, src[(xs - 1) >> 1]), ea);
+                row[xs - 1] = blend(row[xs - 1], tinted_at(ctx, src[(xs - 1) >> 1], (xs - 1) >> 1, py >> 1), ea);
             }
             if (xe >= b->xs && xe < b->xe) {
-                row[xe] = blend(row[xe], tinted(ctx, src[xe >> 1]), ea);
+                row[xe] = blend(row[xe], tinted_at(ctx, src[xe >> 1], xe >> 1, py >> 1), ea);
             }
         }
         xs = xs < b->xs ? b->xs : xs;
         xe = xe > b->xe ? b->xe : xe;
         if (n->opacity == 255) {
             /* The backdrop lines up with the screen: column x comes from source x / 2 */
-            copy_doubled(row, src, 0, xs, xe, ctx);
+            copy_doubled(row, src, 0, xs, xe, py >> 1, ctx);
         } else {
             /* Fading in or out over what is below */
             for (int i = xs; i < xe; i++) {
-                row[i] = blend(row[i], tinted(ctx, src[i >> 1]), a);
+                row[i] = blend(row[i], tinted_at(ctx, src[i >> 1], i >> 1, py >> 1), a);
             }
         }
     }
@@ -798,7 +860,6 @@ static void find_layers(const band_t *b, const os_node_t *n, render_ctx_t *ctx, 
             ctx->tint = NULL;
         } else if (n->kind == NODE_RECT) {
             ctx->tint = n;
-            ctx->tint_a = alpha32(n->opacity);
         }
     }
     for (const os_node_t *c = n->first; c && fade; c = c->next) {
@@ -864,8 +925,11 @@ static void render(const band_t *b, const os_node_t *n, render_ctx_t *ctx)
 
 void scene_render(const band_t *b)
 {
-    render_ctx_t ctx = { NULL, NULL, 0, 32 };
+    render_ctx_t ctx = { .fade = 32 };
     find_layers(b, &s_root, &ctx, 32);
+    if (ctx.tint) {
+        ctx.lut = tint_get(ctx.tint->color, ctx.tint->opacity);
+    }
     if (!ctx.skip_until) {
         /* Black behind everything */
         const uint16_t bg = tinted(&ctx, 0);

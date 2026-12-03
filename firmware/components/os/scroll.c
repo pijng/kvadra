@@ -13,6 +13,7 @@
 #define MAX_SCROLLS     8
 #define FRICTION        0.998f      /* velocity kept per ms (iOS "normal" deceleration) */
 #define STOP_PX_S       12.0f
+#define BOUNCE_PX_S     1500.0f     /* slower coasts land softly on an end, faster ones bounce */
 #define CATCH_PX_S      60.0f       /* a touch while moving faster than this only stops it */
 #define RUBBER          0.55f
 #define END_PAD         16          /* free space after the last item */
@@ -172,6 +173,10 @@ void scroll_release(float vy)
     s_active = NULL;
     sc->vel = -vy;
     if (sc->off < 0 || sc->off > sc->max_off) {
+        /* Released past an end: back to it; a push further out only shortens the way back */
+        if ((sc->off < 0 && sc->vel < 0) || (sc->off > sc->max_off && sc->vel > 0)) {
+            sc->vel = 0;
+        }
         sc->mode = MODE_SPRING;
         sc->spring = (spring_t){ sc->off, sc->vel, clamp_off(sc, sc->off) };
     } else {
@@ -183,8 +188,8 @@ void scroll_step(float dt)
 {
     for (int i = 0; i < MAX_SCROLLS; i++) {
         scroll_t *sc = &s_scrolls[i];
-        if (!sc->node) {
-            continue;
+        if (!sc->node || !scene_shown(sc->node)) {
+            continue;   /* hidden (app in the background): its content is not measured, keep the offset */
         }
         /* Content height from what is in it (geometry of the last frame) */
         int cx, cy, vx, vy;
@@ -196,9 +201,28 @@ void scroll_step(float dt)
         sc->max_off = content_h > sc->h ? content_h - sc->h : 0;
 
         switch (sc->mode) {
-        case MODE_COAST:
-            sc->off += sc->vel * dt;
-            sc->vel *= powf(FRICTION, dt * 1000.0f);
+        case MODE_COAST: {
+            /*
+             * Friction alone would carry it `|vel| / decay` px further. If that is past the end
+             * and the throw is not a hard one, brake harder so it comes to rest exactly at the end
+             * (no bounce on a slow scroll; iOS does the same)
+             */
+            const float decay = -logf(FRICTION) * 1000.0f;    /* per second */
+            const float room = sc->vel > 0 ? sc->max_off - sc->off : sc->off;
+            float k = decay;
+            if (fabsf(sc->vel) < BOUNCE_PX_S && fabsf(sc->vel) > decay * room) {
+                k = fabsf(sc->vel) / fmaxf(room, 0.5f);
+            }
+            const float v0 = sc->vel;
+            sc->vel *= expf(-k * dt);
+            sc->off += (v0 - sc->vel) / k;      /* exact distance of the exponential slowdown */
+            if (k > decay && fabsf(sc->vel) < STOP_PX_S) {
+                sc->off = sc->vel > 0 ? sc->max_off : 0;
+                sc->vel = 0;
+                sc->mode = MODE_IDLE;
+                sc->bar_t = 0;
+                break;
+            }
             if (sc->off < 0 || sc->off > sc->max_off) {
                 /* Hit an end while coasting: bounce back with the remaining speed */
                 sc->mode = MODE_SPRING;
@@ -208,6 +232,7 @@ void scroll_step(float dt)
             }
             sc->bar_t = 0;
             break;
+        }
         case MODE_SPRING:
             spring_step_omega(&sc->spring, dt, 16.0f);
             sc->off = sc->spring.x;
