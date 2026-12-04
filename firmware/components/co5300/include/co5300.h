@@ -60,6 +60,12 @@ uint16_t *co5300_band_acquire(void);
  */
 void co5300_band_submit(uint16_t *buf, int x, int y, int w, int h);
 
+/*
+ * Bands the SPI cut short since the last call (the GDMA fell behind on a busy bus): the panel holds
+ * a damaged band, so the caller repaints the whole screen. total (optional): count since boot.
+ */
+uint32_t co5300_take_underruns(uint32_t *total);
+
 /* Give a buffer from co5300_band_acquire() back without sending it (used as scratch) */
 void co5300_band_release(uint16_t *buf);
 

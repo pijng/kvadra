@@ -44,3 +44,10 @@ struct EspQspiDeviceClass {
 
 /* Attach the device that answers transactions of a TYPE_ESP32S3_GPSPI master */
 void esp32s3_gpspi_attach(DeviceState *spi, EspQspiDevice *device);
+
+/*
+ * Fault injection: the next DMA TX transfer is cut short as on the chip when the GDMA falls
+ * behind — the SPI stops with OUTFIFO_EMPTY_ERR, the device gets zeros and the GDMA channel is not
+ * read (no TOTAL_EOF).
+ */
+void esp32s3_gpspi_cut_next(DeviceState *spi);

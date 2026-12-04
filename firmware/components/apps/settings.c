@@ -207,12 +207,12 @@ static void refresh_system(void)
 
     const size_t used_int = st.total_internal - st.free_internal, used_ps = st.total_psram - st.free_psram;
     if (s.sys_ram_caption) {
-        snprintf(buf, sizeof(buf), "Внутренняя: занято %u из %u КБ", (unsigned)(used_int / 1024),
+        snprintf(buf, sizeof(buf), "Внутренняя: свободно %u из %u КБ", (unsigned)(st.free_internal / 1024),
                  (unsigned)(st.total_internal / 1024));
         os_node_set_text(s.sys_ram_caption, buf);
     }
     if (s.sys_psram_caption) {
-        snprintf(buf, sizeof(buf), "PSRAM: занято %.1f из %.1f МБ", used_ps / 1048576.0, st.total_psram / 1048576.0);
+        snprintf(buf, sizeof(buf), "PSRAM: свободно %.1f из %.1f МБ", st.free_psram / 1048576.0, st.total_psram / 1048576.0);
         os_node_set_text(s.sys_psram_caption, buf);
     }
     /* 60 s of history, used KB */
@@ -264,14 +264,26 @@ static os_node_t *slider_row(os_node_t *page, int y, os_icon_t small, os_icon_t 
 }
 
 /* A rounded card with a caption on top and a full-width chart under it; returns the chart */
+/* limit > 0: the scale goes 10 % above it and a red line marks it */
 static os_node_t *chart_card(os_node_t *page, int y, os_node_t **caption, const char *label, int min, int max,
-                             os_color_t color)
+                             os_color_t color, int limit)
 {
     os_node_rect(page, KIT_MARGIN, y, OS_SCREEN_W - 2 * KIT_MARGIN, CHART_CARD_H, OS_RADIUS_M, KIT_GROUP);
     *caption = os_node_text(page, KIT_MARGIN + KIT_INSET, y + CHART_TOP, OS_FONT_CAPTION, OS_ALIGN_LEFT,
                             KIT_SECONDARY, label);
-    return os_node_chart(page, KIT_MARGIN + CHART_INSET, y + CHART_TOP + CHART_CAPTION + CHART_GAP,
-                         OS_SCREEN_W - 2 * KIT_MARGIN - 2 * CHART_INSET, CHART_H, MEM_POINTS, min, max, color);
+    const int cy = y + CHART_TOP + CHART_CAPTION + CHART_GAP, cw = OS_SCREEN_W - 2 * KIT_MARGIN - 2 * CHART_INSET;
+    if (limit > 0) {
+        max = limit + limit / 10;
+    }
+    os_node_t *chart = os_node_chart(page, KIT_MARGIN + CHART_INSET, cy, cw, CHART_H, MEM_POINTS, min, max, color);
+    if (limit > 0) {
+        const int ly = cy + CHART_H - (int)((int64_t)CHART_H * (limit - min) / (max - min));
+        /* Dashed, Grafana-style threshold: 8 px dashes, 6 px gaps */
+        for (int dx = 0; dx < cw; dx += 14) {
+            os_node_rect(page, KIT_MARGIN + CHART_INSET + dx, ly - 1, dx + 8 <= cw ? 8 : cw - dx, 2, 0, OS_COLOR_RED);
+        }
+    }
+    return chart;
 }
 
 /* ---- screens ---- */
@@ -780,9 +792,9 @@ static void open_system(os_node_t *node, void *ctx)
     /* Used memory on the full scale (0 .. heap size, KB): the heights read as "how full" */
     os_status_t st;
     os_get_status(&st);
-    s.sys_ram_chart = chart_card(page, mem_y, &s.sys_ram_caption, "", 0, (int)(st.total_internal / 1024), KIT_ACCENT);
-    s.sys_psram_chart = chart_card(page, mem_y + CHART_CARD_H + CHART_GAP_Y, &s.sys_psram_caption, "",
-                                   0, (int)(st.total_psram / 1024), KIT_GREEN);
+    s.sys_ram_chart = chart_card(page, mem_y, &s.sys_ram_caption, "", 0, 0, KIT_ACCENT, (int)(st.total_internal / 1024));
+    s.sys_psram_chart = chart_card(page, mem_y + CHART_CARD_H + CHART_GAP_Y, &s.sys_psram_caption, "", 0, 0,
+                                   KIT_GREEN, (int)(st.total_psram / 1024));
     refresh_system();
 }
 

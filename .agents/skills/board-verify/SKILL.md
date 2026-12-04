@@ -64,12 +64,25 @@ while time.time() < end:
 Reset with the DTR/RTS pulse (the board's auto-reset circuit; esptool drives the same lines) or
 power-cycle. STATS interleaves with logs — filter by prefix.
 
+## A hang: collect evidence before resetting
+
+- Do not reset. Check what still lives: `tools/console.py mem` (console task) and whether STATS
+  lines still come (UI task). Console alive + no STATS = the UI task is blocked.
+- Task backtraces without new firmware: `openocd -f board/esp32s3-builtin.cfg` (service) +
+  `xtensa-esp32s3-elf-gdb -batch -ex 'target extended-remote :3333' -ex 'thread apply all bt'
+  firmware/build/amoled216.elf`; static state: `p 'co5300.c'::s`. Attaching over the built-in
+  USB-JTAG RESETS the cores (PC 0x40000400, "Core was reset"): RAM (tasks, driver state) is the
+  hang's, peripheral registers are reset values — read registers from firmware instead (a timed
+  wait that logs them, as `co5300.c` `log_stall` does). Stop OpenOCD and reflash afterwards.
+- Reproduce with a scripted loop over the serial port (one process owns the port: send `tap`/
+  `swipe`, read the log, stop when STATS stop), then fix and re-run the same loop.
+
 ## Heap and what only the board can prove
 
 - `tools/console.py mem` after boot with Wi-Fi + BLE on: internal free ~79 KB, minimum ~43 KB (BLE off: ~115 KB);
   check `largest` can still satisfy the next DMA/band allocation. See skill `memory-budget`.
 - «Настройки → Система» shows the same trend: swipe 240 400→240 200, tap 240 334; two charts
-  («занято X из Y») update once per second.
+  («свободно X из Y», columns = used, dashed red line = total) update once per second.
 - Board only: Wi-Fi/BT scan, join, password, reconnect, SNTP→RTC (the emulator has no radio:
   services log `unavailable: no radio (emulator)`, UI shows «Wi-Fi недоступен на этом устройстве»);
   real panel timing/tears/scanline; brightness 0, AOD, sleep/wake, touch calibration; actual

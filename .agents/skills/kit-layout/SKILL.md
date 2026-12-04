@@ -55,7 +55,7 @@ Copy `chart_card` in `apps/settings.c`: a group card at `KIT_MARGIN`, width
 `OS_SCREEN_W - 2*KIT_MARGIN`, radius `OS_RADIUS_M`; caption line 10 px below the top (25 px
 high), then 7 px gap, a 96 px chart, 12 px bottom. The chart spans the card minus `CHART_INSET`
 (12) on each side and uses `os_node_chart(page, ..., MEM_POINTS, min, max, color)` with `0..total`.
-Once per second set the caption «занято X из Y» and call `os_chart_push`.
+Once per second set the caption «свободно X из Y» (columns show used; a dashed red line marks the total, scale 10 % above it) and call `os_chart_push`.
 
 ## Text input (`os_text_input`)
 

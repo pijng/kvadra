@@ -38,6 +38,7 @@
 #include "soc/gpio_struct.h"
 #include "soc/interrupts.h"
 #include "soc/spi_struct.h"
+#include "soc/system_reg.h"
 
 static const char *TAG = "co5300";
 
@@ -85,6 +86,8 @@ static DRAM_ATTR struct {
     int head, count;                    /* queued jobs, not yet started */
     bool busy;                          /* a band is on the bus */
     int dma_ch;
+    bool resync;                        /* a band was cut short: the next one re-sends its window */
+    uint32_t underruns, underruns_total;  /* bands cut short (since the last take / since boot) */
     portMUX_TYPE mux;
     QueueHandle_t free_bufs;
     SemaphoreHandle_t idle;             /* given when the queue drains */
@@ -174,6 +177,7 @@ static void IRAM_ATTR start_pixels(const uint16_t *buf, uint32_t bytes, uint8_t 
     s.desc[n - 1].next = NULL;
 
     load_shape(SHAPE_PIXELS, cmd);
+    HW->dma_int_clr.outfifo_empty_err = 1;
     spi_ll_set_mosi_bitlen(HW, bytes * 8);
     gdma_ll_tx_reset_channel(&GDMA, s.dma_ch);
     spi_ll_dma_tx_fifo_reset(HW);
@@ -198,11 +202,13 @@ static void IRAM_ATTR kick(void)
     s.count--;
     s.busy = true;
     s.inflight = j->buf;
-    if (j->window) {
+    const bool window = j->window || s.resync;
+    s.resync = false;
+    if (window) {
         send_cmd(CMD_CASET, j->caset, 4);
         send_cmd(CMD_PASET, j->paset, 4);
     }
-    start_pixels(j->buf, j->bytes, j->window ? CMD_RAMWR : CMD_RAMWRC);
+    start_pixels(j->buf, j->bytes, window ? CMD_RAMWR : CMD_RAMWRC);
 }
 
 static void IRAM_ATTR dma_isr(void *arg)
@@ -219,6 +225,13 @@ static void IRAM_ATTR dma_isr(void *arg)
     while (!spi_ll_usr_is_done(HW)) {
     }
     cs_high();
+    if (HW->dma_int_raw.outfifo_empty_err) {
+        /* The data all left the GDMA, but the SPI ran dry on the way: a damaged band */
+        HW->dma_int_clr.outfifo_empty_err = 1;
+        s.underruns++;
+        s.underruns_total++;
+        s.resync = true;
+    }
     uint16_t *done = s.inflight;
     s.busy = false;
     if (s.count) {
@@ -235,6 +248,51 @@ static void IRAM_ATTR dma_isr(void *arg)
     }
 }
 
+/*
+ * A band the SPI cut short. When the GDMA cannot keep up (Wi-Fi traffic on the internal bus) the
+ * SPI master stops with OUTFIFO_EMPTY_ERR; the GDMA then never reaches TOTAL_EOF and no interrupt
+ * comes. The waiting task finishes such a band as the ISR would: the panel got part of it, so the
+ * next band re-sends its window and the frame loop repaints the screen (co5300_take_underruns).
+ */
+static void recover_cut_band(void)
+{
+    uint16_t *done = NULL;
+    bool drained = false;
+    portENTER_CRITICAL(&s.mux);
+    const bool cut = s.busy && !HW->cmd.usr && HW->dma_int_raw.outfifo_empty_err &&
+                     !(gdma_ll_tx_get_interrupt_status(&GDMA, s.dma_ch, true) & GDMA_LL_EVENT_TX_TOTAL_EOF);
+    if (cut) {
+        HW->dma_int_clr.outfifo_empty_err = 1;
+        gdma_ll_tx_reset_channel(&GDMA, s.dma_ch);
+        cs_high();
+        s.underruns++;
+        s.underruns_total++;
+        s.resync = true;
+        done = s.inflight;
+        s.busy = false;
+        if (s.count) {
+            kick();
+        }
+        drained = !s.busy;
+    }
+    portEXIT_CRITICAL(&s.mux);
+    if (done) {
+        xQueueSend(s.free_bufs, &done, 0);
+        if (drained) {
+            xSemaphoreGive(s.idle);
+        }
+    }
+}
+
+/* Waiting this long for a band (< 1 ms on the bus) is a bug: log what the hardware does */
+static void log_stall(void)
+{
+    ESP_LOGE(TAG, "band stuck: busy %d queued %d | spi cmd %08lx dma_int_raw %08lx | gdma ch%d raw %08lx link %08lx "
+             "state %08lx", s.busy, s.count, (unsigned long)HW->cmd.val, (unsigned long)HW->dma_int_raw.val, s.dma_ch,
+             (unsigned long)GDMA.channel[s.dma_ch].out.int_raw.val, (unsigned long)GDMA.channel[s.dma_ch].out.link.val,
+             (unsigned long)GDMA.channel[s.dma_ch].out.state.val);
+}
+
 /* ---- public API ---- */
 
 int co5300_band_rows(void)
@@ -245,8 +303,25 @@ int co5300_band_rows(void)
 uint16_t *co5300_band_acquire(void)
 {
     uint16_t *buf;
-    xQueueReceive(s.free_bufs, &buf, portMAX_DELAY);
+    for (int waited_ms = 0; xQueueReceive(s.free_bufs, &buf, pdMS_TO_TICKS(2)) != pdTRUE; waited_ms += 2) {
+        recover_cut_band();
+        if (waited_ms % 2000 == 1000) {
+            log_stall();
+        }
+    }
     return buf;
+}
+
+uint32_t co5300_take_underruns(uint32_t *total)
+{
+    portENTER_CRITICAL(&s.mux);
+    const uint32_t n = s.underruns;
+    s.underruns = 0;
+    if (total) {
+        *total = s.underruns_total;
+    }
+    portEXIT_CRITICAL(&s.mux);
+    return n;
 }
 
 void co5300_band_release(uint16_t *buf)
@@ -262,14 +337,16 @@ void co5300_band_submit(uint16_t *buf, int x, int y, int w, int h)
     assert(x + w <= CO5300_WIDTH && y + h <= CO5300_HEIGHT);
     assert((size_t)w * (size_t)h <= (size_t)d.band_rows * CO5300_WIDTH);
 
-    job_t j = { .buf = buf, .bytes = (uint32_t)w * (uint32_t)h * 2 };
+    /* The window is kept for every band: after a cut band the next one must re-send it */
+    const int x2 = x + w - 1, y2 = CO5300_HEIGHT - 1;
+    job_t j = {
+        .buf = buf,
+        .bytes = (uint32_t)w * (uint32_t)h * 2,
+        .caset = { x >> 8, x & 0xFF, x2 >> 8, x2 & 0xFF },
+        .paset = { y >> 8, y & 0xFF, y2 >> 8, y2 & 0xFF },
+    };
     xSemaphoreTake(d.lock, portMAX_DELAY);
-    if (x != d.next_x || w != d.next_w || y != d.next_y) {
-        const int x2 = x + w - 1, y2 = CO5300_HEIGHT - 1;
-        j.window = true;
-        j.caset[0] = x >> 8, j.caset[1] = x & 0xFF, j.caset[2] = x2 >> 8, j.caset[3] = x2 & 0xFF;
-        j.paset[0] = y >> 8, j.paset[1] = y & 0xFF, j.paset[2] = y2 >> 8, j.paset[3] = y2 & 0xFF;
-    }
+    j.window = x != d.next_x || w != d.next_w || y != d.next_y;
     d.next_x = x;
     d.next_w = w;
     d.next_y = y + h;
@@ -287,6 +364,7 @@ void co5300_band_submit(uint16_t *buf, int x, int y, int w, int h)
 /* Caller holds d.lock */
 static void wait_idle_locked(void)
 {
+    int waited_ms = 0;
     for (;;) {
         portENTER_CRITICAL(&s.mux);
         const bool idle = !s.busy && !s.count;
@@ -294,7 +372,13 @@ static void wait_idle_locked(void)
         if (idle) {
             return;
         }
-        xSemaphoreTake(s.idle, portMAX_DELAY);
+        if (xSemaphoreTake(s.idle, pdMS_TO_TICKS(2)) != pdTRUE) {
+            recover_cut_band();
+            if (waited_ms % 2000 == 1000) {
+                log_stall();
+            }
+            waited_ms += 2;
+        }
     }
 }
 
@@ -567,6 +651,10 @@ esp_err_t co5300_init(const co5300_config_t *cfg)
     for (int i = 0; i < d.nbufs; i++) {
         xQueueSend(s.free_bufs, &d.bufs[i], 0);
     }
+    /* A TOTAL_EOF left over from spi_master's own transfers must not look like a finished band */
+    gdma_ll_tx_clear_interrupt_status(&GDMA, s.dma_ch, UINT32_MAX);
+    /* Highest GDMA priority: the display must win the bus over other DMA users (fewer cut bands) */
+    gdma_ll_tx_set_priority(&GDMA, s.dma_ch, 9);
     ESP_RETURN_ON_ERROR(esp_intr_alloc(ETS_DMA_OUT_CH0_INTR_SOURCE + s.dma_ch, ESP_INTR_FLAG_IRAM, dma_isr, NULL,
                                        &d.intr), TAG, "dma interrupt");
     gdma_ll_tx_enable_interrupt(&GDMA, s.dma_ch, GDMA_LL_EVENT_TX_TOTAL_EOF, true);

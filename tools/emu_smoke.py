@@ -385,6 +385,22 @@ def main():
         expect("swipe 400 240 80 240 300", {"page": 1}, "swipe left shows the second home page")
         expect("swipe 80 240 400 240 300", {"page": 0}, "swipe right goes back to the first page")
 
+        # A display band cut short on the bus. On the chip the GDMA falls behind under Wi-Fi traffic,
+        # the SPI stops with OUTFIFO_EMPTY_ERR and no completion interrupt comes (the UI used to
+        # hang forever). The driver must finish the band, keep drawing and repaint the strip.
+        before = os.path.join(args.out, "cut_before.ppm")
+        ctl.call(f"shot {before}")
+        ctl.call("spi-cut")
+        expect("swipe 400 240 80 240 300", {"page": 1}, "the UI keeps drawing after a display band is cut short")
+        expect("swipe 80 240 400 240 300", {"page": 0, "cut": 1}, "the cut band is counted (STATS cut=1)")
+        after = os.path.join(args.out, "cut_after.ppm")
+        ctl.call(f"shot {after}")
+        # Below the status bar (its clock may tick): the same picture, no black strip left
+        img_before, img_after = read_ppm(before)[2], read_ppm(after)[2]
+        row = 480 * 3
+        if img_before[48 * row:] != img_after[48 * row:]:
+            failures.append("after a cut band the screen is repainted to the same picture")
+
         # Apps: the Settings icon (128,132). Settings is a list of sections
         # (Wi-Fi 194, Bluetooth 262, Экран 354, Звук 422, Система 514 after scrolling) that
         # open screens of their own.

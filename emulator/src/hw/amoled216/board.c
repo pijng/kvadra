@@ -61,6 +61,7 @@ typedef struct Amoled216Board {
     uint32_t refresh_mhz;
 
     DeviceState *panel;
+    DeviceState *spi2;                  /* the panel's SPI master (fault injection) */
     DeviceState *touch;
     DeviceState *pmu;
     qemu_irq boot_pin;
@@ -247,7 +248,7 @@ static void ctl_command(char *line)
 
     if (!strcmp(argv[0], "help")) {
         ctl_reply("ok commands: touch down|move X Y; touch up; tap X Y [MS]; swipe X0 Y0 X1 Y1 MS; "
-                  "key pwr|pwr-long|boot-down|boot-up; shot PATH.ppm; stats; scale K; window N");
+                  "key pwr|pwr-long|boot-down|boot-up; shot PATH.ppm; stats; spi-cut; scale K; window N");
     } else if ((!strcmp(argv[0], "scale") || !strcmp(argv[0], "window")) && argc >= 2) {
         Error *err = NULL;
         const bool ok = !strcmp(argv[0], "scale") ? set_scale(g_ascii_strtod(argv[1], NULL), &err)
@@ -308,6 +309,10 @@ static void ctl_command(char *line)
             ctl_reply("err %s", error_get_pretty(err));
             error_free(err);
         }
+    } else if (!strcmp(argv[0], "spi-cut")) {
+        /* The next display band is cut short as when the GDMA falls behind on the chip */
+        esp32s3_gpspi_cut_next(board.spi2);
+        ctl_reply("ok");
     } else if (!strcmp(argv[0], "stats")) {
         Co5300Stats st;
         co5300_get_stats(board.panel, &st);
@@ -356,6 +361,7 @@ void amoled216_board_init(MachineState *machine, const Amoled216SocLinks *soc)
     qdev_realize_and_unref(board.panel, NULL, &error_fatal);
     qemu_register_resettable(OBJECT(board.panel));
     esp32s3_gpspi_attach(soc->spi2, ESP_QSPI_DEVICE(board.panel));
+    board.spi2 = soc->spi2;
     qdev_connect_gpio_out_named(gpio, ESP32S3_GPIO_PIN_OUT, PIN_LCD_CS,
                                 qdev_get_gpio_in_named(board.panel, CO5300_GPIO_CS, 0));
     qdev_connect_gpio_out_named(gpio, ESP32S3_GPIO_PIN_OUT, PIN_LCD_RESET,

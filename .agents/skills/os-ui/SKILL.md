@@ -77,7 +77,7 @@ owner with `*_set_owner` around `create`, `*_release_owner` on close (copy `slid
 | root | Wi-Fi, Bluetooth · Экран, Звук · Система, Об устройстве (no captions, `KIT_LIST_Y`) |
 | Wi-Fi | switch; current network row with check; «СЕТИ» list with lock then signal bars at the right; tap secure network → `os_text_input` password sheet; details screen with Сеть/IP/Сигнал/MAC and red «Забыть эту сеть»; scans every 10 s while open |
 | Bluetooth | switch, «Адрес», «УСТРОЙСТВА ПОБЛИЗОСТИ» (name + dBm), «Искать снова» |
-| Система | ПРОИЗВОДИТЕЛЬНОСТЬ (fps, RAM, PSRAM), УСТРОЙСТВО (storage, battery, firmware, uptime), ПАМЯТЬ (two charts «занято X из Y», 0..total) |
+| Система | ПРОИЗВОДИТЕЛЬНОСТЬ (fps, RAM, PSRAM), УСТРОЙСТВО (storage, battery, firmware, uptime), ПАМЯТЬ (two charts: columns = used, dashed red line = total, caption «свободно X из Y») |
 
 ## Status bar (`shell.c bar_layout`)
 

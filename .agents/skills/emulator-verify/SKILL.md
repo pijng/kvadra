@@ -61,7 +61,7 @@ Then `read /tmp/amoled216-capture/sheet.png` (contact sheet) or single `NN_name.
 ## Control socket (`help` lists all)
 
 `touch down|move X Y`, `touch up`, `tap X Y [MS]`, `swipe X0 Y0 X1 Y1 MS`,
-`key pwr|pwr-long|boot-down|boot-up` (PWR short: sleep/wake, long: power menu; the power off capsule ends QEMU via AXP2101 0x10 bit 0), `shot PATH.ppm`, `stats`, `scale K`, `window N`.
+`key pwr|pwr-long|boot-down|boot-up` (PWR short: sleep/wake, long: power menu; the power off capsule ends QEMU via AXP2101 0x10 bit 0), `shot PATH.ppm`, `stats`, `spi-cut` (fault: the next display band is cut short as when the chip's GDMA falls behind — SPI stops with OUTFIFO_EMPTY_ERR, no TOTAL_EOF), `scale K`, `window N`.
 Gestures emit `event gesture-done` 40 ms (virtual) after the lift, so back-to-back taps stay two strokes (the touch controller reports at its own rate). `stats` → panel model counters incl. `torn`, `brightness`,
 `vtime_ms` (guest time).
 
@@ -70,6 +70,8 @@ Gestures emit `event gesture-done` 40 ms (virtual) after the lift, so back-to-ba
 `fps` scan passes/s (60 expected) · `frame_ms`/`max_frame_ms` busy time of drawn frames
 (budget 16.6) · `render_ms` · `drawn` frames that sent pixels · `rows` avg damaged rows ·
 `missed` scan passes without a frame · `late` frames pushed to the next pass by slow callbacks ·
+`cut` display bands cut short on the bus since boot (each forces a full repaint; on the board a
+few per hour under Wi‑Fi traffic is expected) ·
 shell state: `shade wifi bt app running switcher cards page battery bright`.
 Parse with `emu_smoke.stats_fields(line)`; match whole lines with `emu_smoke.STATS_LINE`
 (the log is read while the guest writes it).

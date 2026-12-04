@@ -235,6 +235,7 @@ uint32_t frame_drawn(void)
 /* ---- frame loop ---- */
 
 static volatile bool s_quiet;
+static uint32_t s_underruns_total;  /* bands cut short on the bus since boot (STATS cut=) */
 
 void frame_quiet(bool quiet)
 {
@@ -293,6 +294,10 @@ static void ui_task(void *arg)
 
         damage_t dmg = { 0, 0 };
         scene_prepare(&dmg);
+        /* A band was cut short on the bus: the panel shows a damaged strip, repaint everything */
+        if (co5300_take_underruns(&s_underruns_total)) {
+            damage_add(&dmg, 0, H);
+        }
         /* Windows start on an even row and span an even number of rows */
         dmg.y0 &= ~1;
         dmg.y1 = (dmg.y1 + 1) & ~1;
@@ -353,12 +358,12 @@ static void ui_task(void *arg)
             if (!s_quiet) {
                 printf("STATS fps=%.2f frame_ms=%.2f scanline=%u touches=%lu down=%d x=%d y=%d"
                        " acquire_ms=%.2f render_ms=%.2f submit_ms=%.2f drain_ms=%.2f max_frame_ms=%.2f"
-                       " drawn=%lu rows=%.0f missed=%lu late=%lu %s\n",
+                       " drawn=%lu rows=%.0f missed=%lu late=%lu cut=%lu %s\n",
                        (double)s_fps, win_busy_us / 1000.0 / n, scanline, (unsigned long)cst9220_report_count(),
                        cur.down ? 1 : 0, cur.x, cur.y, win_acquire_us / 1000.0 / n, win_render_us / 1000.0 / n,
                        win_submit_us / 1000.0 / n, win_drain_us / 1000.0 / n, win_max_us / 1000.0,
                        (unsigned long)win_drawn, win_rows / n, (unsigned long)win_missed,
-                       (unsigned long)win_late, shell);
+                       (unsigned long)win_late, (unsigned long)s_underruns_total, shell);
             }
             fflush(stdout);
             win_start = t1;

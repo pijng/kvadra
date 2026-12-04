@@ -141,6 +141,7 @@ struct Esp32s3GpspiState {
     bool busy;
     EspQspiXfer xfer;
     bool mosi_dma;
+    bool cut_next;                      /* fault injection: cut the next DMA TX transfer */
     bool miso_dma;
     uint8_t mosi_buf[SPI_MAX_BYTES];
     uint8_t miso_buf[SPI_MAX_BYTES];
@@ -302,7 +303,11 @@ static void gpspi_done(void *opaque)
     uint32_t chan;
 
     if (x->mosi_bits) {
-        if (s->mosi_dma) {
+        if (s->mosi_dma && s->cut_next) {
+            s->cut_next = false;
+            memset(s->mosi_buf, 0, mosi_bytes);
+            s->int_raw |= R_SPI_DMA_INT_RAW_OUTFIFO_EMPTY_ERR_MASK;
+        } else if (s->mosi_dma) {
             if (!s->gdma || !esp_gdma_get_channel_periph(s->gdma, s->gdma_periph, ESP_GDMA_OUT_IDX, &chan) ||
                 !esp_gdma_read_channel(s->gdma, chan, s->mosi_buf, mosi_bytes)) {
                 qemu_log_mask(LOG_GUEST_ERROR, "%s: DMA TX of %u bytes failed\n", __func__, mosi_bytes);
@@ -537,6 +542,11 @@ static const TypeInfo gpspi_info = {
 void esp32s3_gpspi_attach(DeviceState *spi, EspQspiDevice *device)
 {
     ESP32S3_GPSPI(spi)->device = device;
+}
+
+void esp32s3_gpspi_cut_next(DeviceState *spi)
+{
+    ESP32S3_GPSPI(spi)->cut_next = true;
 }
 
 static const TypeInfo esp_qspi_device_info = {
