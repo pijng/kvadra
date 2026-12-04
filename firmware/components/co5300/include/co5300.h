@@ -63,10 +63,11 @@ void co5300_band_submit(uint16_t *buf, int x, int y, int w, int h);
 /* Block until every queued transfer has completed and all buffers are back in the pool. */
 void co5300_wait_idle(void);
 
-/* Current panel scan line (command 0x45). Waits for idle first. */
+/* Current panel scan line (command 0x45). Waits for idle first. ESP_ERR_NOT_SUPPORTED when the panel
+ * does not answer reads (the Waveshare 2.16 board). */
 esp_err_t co5300_read_scanline(uint16_t *line);
 
-/* Display ID (command 0x04, 3 bytes). Waits for idle first. */
+/* Display ID (command 0x04, 3 bytes). Waits for idle first. ESP_ERR_NOT_SUPPORTED as above. */
 esp_err_t co5300_read_id(uint8_t id[3]);
 
 /* Write brightness (0x51). */
@@ -74,6 +75,9 @@ void co5300_set_brightness(uint8_t level);
 
 /* Display on (0x29) / off (0x28). */
 void co5300_set_power(bool on);
+
+/* Memory access control (0x36): orientation of the picture on the glass */
+void co5300_set_madctl(uint8_t value);
 
 #ifdef __cplusplus
 }

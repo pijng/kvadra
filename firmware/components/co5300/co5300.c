@@ -101,6 +101,7 @@ static struct {
     int next_x, next_w, next_y;         /* where RAMWRC would continue; next_w = 0: unknown */
     spi_device_handle_t wr, rd;
     intr_handle_t intr;
+    bool can_read;                      /* the panel answers reads (scan position, ID) */
 } d;
 
 /* ---- transfers from the recorded shapes (IRAM: also used by the ISR) ---- */
@@ -317,6 +318,9 @@ static esp_err_t read_cmd(uint8_t cmd, uint8_t *out, int n)
     if (!d.inited) {
         return ESP_ERR_INVALID_STATE;
     }
+    if (!d.can_read) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
     xSemaphoreTake(d.lock, portMAX_DELAY);
     wait_idle_locked();
     portENTER_CRITICAL(&s.mux);
@@ -383,7 +387,9 @@ static const init_cmd_t s_init_seq[] = {
     { 0x63, 1, { 0xFF }, 0 },
     { CMD_CASET, 4, { 0x00, 0x00, 0x01, 0xDF }, 0 },
     { CMD_PASET, 4, { 0x00, 0x00, 0x01, 0xDF }, 0 },
-    { 0x36, 1, { 0xA0 }, 0 },
+    /* The board is mounted on its right side; with MADCTL 0x00 the panel scans the picture
+     * top to bottom, so the bands go out in scan order (docs/BRINGUP.md). */
+    { 0x36, 1, { 0x00 }, 0 },
     { CMD_DISPON, 0, { 0 }, 600 },
 };
 
@@ -522,6 +528,22 @@ esp_err_t co5300_init(const co5300_config_t *cfg)
     };
     idf_tx(d.rd, &rdt, SHAPE_READ);
 
+    /* Can the panel answer reads? On the Waveshare 2.16 board it cannot: the panel never drives
+     * SIO0, and with the pull-up a read is the tail of our own address bits rising to 0xFF
+     * (e.g. 07 FF FF). A panel that answers returns its ID (04h) with no 0xFF / 0x00 run. */
+    gpio_pullup_en(BOARD_LCD_SIO0);
+    spi_transaction_t id = {
+        .cmd = OP_READ_CMD, .addr = (uint32_t)CMD_RDDID << 8, .flags = SPI_TRANS_USE_RXDATA, .rxlength = 24,
+    };
+    spi_device_polling_transmit(d.rd, &id);
+    const bool floating = id.rx_data[1] == 0xFF && id.rx_data[2] == 0xFF;
+    const bool grounded = !id.rx_data[0] && !id.rx_data[1] && !id.rx_data[2];
+    d.can_read = !floating && !grounded;
+    if (!d.can_read) {
+        ESP_LOGW(TAG, "the panel does not answer reads (ID reads %02x %02x %02x): no scan position", id.rx_data[0],
+                 id.rx_data[1], id.rx_data[2]);
+    }
+
     /* The bus is ours from now on: spi_master never touches SPI2 again */
     ESP_RETURN_ON_ERROR(spi_device_acquire_bus(d.wr, portMAX_DELAY), TAG, "acquire bus");
     spi_ll_disable_int(HW);
@@ -549,4 +571,10 @@ esp_err_t co5300_init(const co5300_config_t *cfg)
     ESP_LOGI(TAG, "ready: %lu Hz write, %lu Hz read, %d x %d-row bands, GDMA ch %d", (unsigned long)bus_hz,
              (unsigned long)read_hz, d.nbufs, d.band_rows, s.dma_ch);
     return ESP_OK;
+}
+
+void co5300_set_madctl(uint8_t value)
+{
+    assert(d.inited);
+    cmd_idle(0x36, &value, 1);
 }

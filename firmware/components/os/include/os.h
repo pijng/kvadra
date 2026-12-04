@@ -99,6 +99,8 @@ void os_publish(const os_event_t *event);
 #define OS_SETTING_MIC          "mic"       /* 0/1: microphone allowed, default 1 */
 #define OS_SETTING_AUTOLOCK     "autolock"  /* seconds until the screen locks, 0 = never; default 60 */
 #define OS_AUTOLOCK_DEFAULT     60
+#define OS_SETTING_TZ           "tz"        /* minutes east of UTC, default OS_TZ_DEFAULT (Moscow) */
+#define OS_TZ_DEFAULT           180
 #define OS_SETTING_AOD          "aod"       /* 0/1: always-on display (clock on the locked screen), default 1 */
 
 int32_t os_setting_get(const char *key, int32_t def);

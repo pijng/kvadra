@@ -8,16 +8,25 @@
  *   - command read:  instruction 0x03, address {0x00, CMD, 0x00} on 1 line, the IC answers on
  *                    SIO0 (3-wire), no dummy cycles, read clock period >= 100 ns.
  *
- * GRAM is kept in picture coordinates (as seen on the glass). A virtual scanner walks the
- * picture rows top to bottom at the refresh rate and presents each row as it passes, so a
- * write that overtakes the scan shows up as a tear exactly like on a real panel. TE follows
+ * GRAM is kept in picture coordinates (as seen on the glass). MADCTL maps a memory window
+ * address to the picture: MV (0x20) exchanges the address axes, MX / MY mirror the column /
+ * row, and "mount-flip-y" mirrors the row once more (a panel mounted the other way up). With
+ * the defaults (no MV/MX/MY, mount-flip-y off) MADCTL 0x00 is an upright picture; the vendor
+ * BSP's 0xA0 (MV|MY) therefore shows it turned a quarter turn, as on the board.
+ *
+ * A virtual scanner walks the picture along one axis at the refresh rate and presents each
+ * line as it passes, so a write that overtakes the scan shows up as a tear exactly like on a
+ * real panel. On the board, with the picture upright (MADCTL 0x00), the scan runs along the
+ * picture rows, top to bottom: horizontal bands written top-down at the scan speed do not
+ * tear. That is the default here. "scan-columns" walks the columns left to right instead
+ * (the old orientation: horizontal bands tore along a diagonal, and only stripes sent right
+ * to left helped); "scan-reverse" flips the direction (x = W-1 first, or y = H-1). TE follows
  * the scanner (vertical blanking, or one line at STESL when set).
  *
- * Model assumptions (to be checked on hardware, see PLAN.md, phase 1):
- *   - the panel is mounted so that MADCTL.MY = 1 gives an upright picture (the vendor BSP
- *     programs 0xA0), property "mount-flip-y";
- *   - the scan runs top to bottom of the upright picture and Get Scan Line (0x45) returns the
- *     picture row, 480.. during the blanking lines;
+ * Model assumptions (see PLAN.md, phase 1):
+ *   - MADCTL 0x00 gives an upright picture (the vendor BSP programs 0xA0);
+ *   - the scan runs along the picture rows by default, y = 0 first, and Get Scan Line (0x45)
+ *     returns the line index along the scan axis, 480.. during the blanking lines;
  *   - blanking lasts "vblank-lines" line periods, refresh is "refresh-mhz" milli-Hz.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -37,7 +46,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(Co5300State, CO5300)
 
 #define W               CO5300_WIDTH
 #define H               CO5300_HEIGHT
-#define SCAN_CHUNK      16          /* rows presented per scanner step */
+#define SCAN_CHUNK      16          /* lines presented per scanner step */
 #define READ_MAX_HZ     10000000u   /* read clock period >= 100 ns */
 
 #define INSTR_WRITE     0x02
@@ -46,6 +55,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(Co5300State, CO5300)
 
 #define MADCTL_MY       0x80
 #define MADCTL_MX       0x40
+#define MADCTL_MV       0x20
 #define MADCTL_BGR      0x08
 #define CTRLD_BCTRL     0x20
 
@@ -60,6 +70,8 @@ struct Co5300State {
     uint32_t refresh_mhz;
     uint32_t vblank_lines;
     bool mount_flip_y;
+    bool scan_columns;          /* scan along columns (left to right) instead of rows */
+    bool scan_reverse;          /* scan the axis in reverse: x = W-1 first, or y = H-1 */
     uint32_t size;              /* host window side in pixels: the picture is resampled to it */
     /* Resampling to the window: output pixel o (either axis) = sum of source pixels
      * tap_first[o] + k, k < tap_n[o], weighted by tap_w[o * MAX_TAPS + k] / TAP_ONE */
@@ -100,21 +112,27 @@ struct Co5300State {
 
     /*
      * Tear detection. A memory write (RAMWR 0x2C and the RAMWRC continuations after it) tears
-     * when, within one scan pass, it puts rows both behind the scan (already presented: they
-     * show next pass) and ahead of it (still to present: they show in this pass) — the pass
-     * then shows part of the new picture and part of the old one. Works for partial updates.
+     * when, within one scan pass, it puts pixels both behind the scan line (already presented:
+     * they show next pass) and ahead of it (still to present: they show in this pass) — the
+     * pass then shows part of the new picture and part of the old one. Behind/ahead is
+     * measured along the scan axis: the column index when "scan-columns", the picture row
+     * otherwise, reversed with "scan-reverse". Works for partial updates.
      */
     bool write_behind;
     bool write_ahead;
     bool pass_torn;
-    uint32_t behind_y, ahead_y;     /* a row written behind / ahead of the scan (diagnostics) */
+    bool answers_reads;
+    /* Lines of the write being processed behind / ahead of the scan (UINT32_MAX: none) */
+    uint32_t behind_y, ahead_y;
+    /* The lines that first made the pass torn, kept for the pass-end report */
+    uint32_t torn_behind, torn_ahead;
     uint64_t torn;
 
     /* scanner */
     int64_t line_ns;
     uint32_t total_lines;
     int64_t frame_start_ns;
-    uint32_t presented;         /* next picture row to present in the current frame */
+    uint32_t presented;         /* next line to present in the current pass */
     bool te_level;
 
     uint64_t frames;
@@ -129,10 +147,10 @@ struct Co5300State {
     /* Surface rows changed since the UI last refreshed (picture rows) */
     uint32_t dirty_y0;
     uint32_t dirty_y1;
-    /* Rows presented during the current scan pass, copied to the window when the pass ends:
-     * the host window refreshes at its own times, so copying rows as the scan passes would
-     * show a seam between two frames for a whole window refresh (a tear the panel never shows
-     * to the eye at 60 Hz) */
+    /* Picture rows touched by the lines presented during the current scan pass, copied to the
+     * window when the pass ends: the host window refreshes at its own times, so copying rows
+     * as the scan passes would show a seam between two frames for a whole window refresh (a
+     * tear the panel never shows to the eye at 60 Hz). A presented column touches every row. */
     uint32_t pass_y0, pass_y1;
 };
 
@@ -234,22 +252,51 @@ static void blit_rows(Co5300State *s, uint32_t y0, uint32_t y1)
     s->dirty_y1 = MAX(s->dirty_y1, oy1);
 }
 
-/* The scanner passes rows y0..y1-1: they now show the GRAM content in the current mode */
-static void present_rows(Co5300State *s, uint32_t y0, uint32_t y1)
+/* Number of lines in one scan pass along the scan axis */
+static uint32_t scan_len(Co5300State *s)
 {
-    if (y0 >= y1) {
+    return s->scan_columns ? W : H;
+}
+
+/*
+ * The scanner passes lines l0..l1-1 of the pass: those columns (or rows) now show the GRAM
+ * content in the current mode. Line index 0 is the first line the scan reaches, so it maps to
+ * x = 0 or y = 0, or to the last column/row with "scan-reverse".
+ */
+static void present_lines(Co5300State *s, uint32_t l0, uint32_t l1)
+{
+    const bool dark = s->in_reset || s->sleeping || !s->display_on || s->all_off;
+    const uint32_t len = scan_len(s);
+
+    if (l0 >= l1 || l0 >= len) {
         return;
     }
-    const bool dark = s->in_reset || s->sleeping || !s->display_on || s->all_off;
-    for (uint32_t y = y0; y < y1; y++) {
-        uint32_t *dst = s->shown + y * W;
-        const uint32_t *src = s->gram + y * W;
-        for (uint32_t x = 0; x < W; x++) {
-            dst[x] = dark ? 0 : s->all_on ? shade(s, 0xFFFFFF) : shade(s, src[x]);
+    l1 = MIN(l1, len);
+    if (s->scan_columns) {
+        const uint32_t x0 = s->scan_reverse ? W - l1 : l0;
+        const uint32_t x1 = s->scan_reverse ? W - l0 : l1;
+        for (uint32_t x = x0; x < x1; x++) {
+            for (uint32_t y = 0; y < H; y++) {
+                const uint32_t px = s->gram[y * W + x];
+                s->shown[y * W + x] = dark ? 0 : s->all_on ? shade(s, 0xFFFFFF) : shade(s, px);
+            }
         }
+        /* A column spans the whole picture: the host window blit covers every row */
+        s->pass_y0 = 0;
+        s->pass_y1 = H;
+    } else {
+        const uint32_t y0 = s->scan_reverse ? H - l1 : l0;
+        const uint32_t y1 = s->scan_reverse ? H - l0 : l1;
+        for (uint32_t y = y0; y < y1; y++) {
+            uint32_t *dst = s->shown + y * W;
+            const uint32_t *src = s->gram + y * W;
+            for (uint32_t x = 0; x < W; x++) {
+                dst[x] = dark ? 0 : s->all_on ? shade(s, 0xFFFFFF) : shade(s, src[x]);
+            }
+        }
+        s->pass_y0 = MIN(s->pass_y0, y0);
+        s->pass_y1 = MAX(s->pass_y1, y1);
     }
-    s->pass_y0 = MIN(s->pass_y0, y0);
-    s->pass_y1 = MAX(s->pass_y1, y1);
 }
 
 static void blit_pass(Co5300State *s)
@@ -274,33 +321,35 @@ static bool te_should_be_high(Co5300State *s, uint32_t line)
     if (s->te_line) {
         return line == s->te_line;
     }
-    return line >= H;
+    return line >= scan_len(s);
 }
 
-/* Bring the scanner up to `now`: present passed rows, roll frames, drive TE, re-arm the timer */
+/* Bring the scanner up to `now`: present passed lines, roll frames, drive TE, re-arm the timer */
 static void scan_advance(Co5300State *s)
 {
     const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     const int64_t frame_ns = s->line_ns * s->total_lines;
+    const uint32_t len = scan_len(s);
 
     if (now - s->frame_start_ns >= frame_ns) {
-        present_rows(s, s->presented, H);
+        present_lines(s, s->presented, len);
         blit_pass(s);
         if (s->pass_torn) {
             s->torn++;
             /* Where and when, to find the frame in the firmware log */
-            fprintf(stderr, "co5300: torn pass at %" PRId64 " ms: rows written behind the scan (e.g. %u) "
-                    "and ahead of it (e.g. %u)\n", now / 1000000, s->behind_y, s->ahead_y);
+            fprintf(stderr, "co5300: torn pass at %" PRId64 " ms: lines written behind the scan (e.g. %u) "
+                    "and ahead of it (e.g. %u)\n", now / 1000000, s->torn_behind, s->torn_ahead);
         }
         s->pass_torn = s->write_behind = s->write_ahead = false;
+        s->behind_y = s->ahead_y = UINT32_MAX;
         const int64_t n = (now - s->frame_start_ns) / frame_ns;
         s->frames += n;
         s->frame_start_ns += n * frame_ns;
         s->presented = 0;
     }
     const uint32_t line = current_line(s, now);
-    const uint32_t upto = MIN(line, H);
-    present_rows(s, s->presented, upto);
+    const uint32_t upto = MIN(line, len);
+    present_lines(s, s->presented, upto);
     s->presented = MAX(s->presented, upto);
 
     const bool te = te_should_be_high(s, line);
@@ -309,8 +358,8 @@ static void scan_advance(Co5300State *s)
         qemu_set_irq(s->te, te);
     }
 
-    /* Next event: the next row chunk, a TE edge or the end of the frame */
-    uint32_t next = line < H ? MIN(line + SCAN_CHUNK, (uint32_t)H) : s->total_lines;
+    /* Next event: the next line chunk, a TE edge or the end of the frame */
+    uint32_t next = line < len ? MIN(line + SCAN_CHUNK, len) : s->total_lines;
     if (s->te_line && line < s->te_line) {
         next = MIN(next, s->te_line);
     } else if (s->te_line && line == s->te_line) {
@@ -326,24 +375,47 @@ static void scan_timer_cb(void *opaque)
 
 /* ---------- GRAM ---------- */
 
+/* Picture pixel for a memory-window address: MADCTL MV exchanges the address axes, MX / MY
+ * mirror the column / row, and "mount-flip-y" mirrors the row once more (a panel mounted the
+ * other way up). With the defaults the map is the identity, so MADCTL 0x00 shows an upright
+ * picture; the vendor BSP's 0xA0 (MV|MY) turns it a quarter turn. */
+static void picture_xy(Co5300State *s, uint32_t px, uint32_t py, uint32_t *x, uint32_t *y)
+{
+    uint32_t u = px, v = py;
+    if (s->madctl & MADCTL_MV) {
+        const uint32_t t = u;
+        u = v;
+        v = t;
+    }
+    *x = (s->madctl & MADCTL_MX) ? W - 1 - u : u;
+    *y = (!!(s->madctl & MADCTL_MY) ^ s->mount_flip_y) ? H - 1 - v : v;
+}
+
 static void store_pixel(Co5300State *s, uint32_t rgb)
 {
     if (s->px < W && s->py < H) {
-        const bool flip_y = !!(s->madctl & MADCTL_MY) ^ s->mount_flip_y;
-        const uint32_t x = (s->madctl & MADCTL_MX) ? W - 1 - s->px : s->px;
-        const uint32_t y = flip_y ? H - 1 - s->py : s->py;
+        uint32_t x, y;
+        picture_xy(s, s->px, s->py, &x, &y);
+        /* Line index of the pixel along the scan axis, 0 = first line the scan reaches */
+        const uint32_t line = s->scan_columns ? (s->scan_reverse ? W - 1 - x : x)
+                                              : (s->scan_reverse ? H - 1 - y : y);
         if (s->madctl & MADCTL_BGR) {
             rgb = ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF);
         }
         s->gram[y * W + x] = rgb;
-        if (y < s->presented) {
+        if (line < s->presented) {
             s->write_behind = true;
-            s->behind_y = y;
+            s->behind_y = line;
         } else {
             s->write_ahead = true;
-            s->ahead_y = y;
+            s->ahead_y = line;
         }
-        s->pass_torn |= s->write_behind && s->write_ahead;
+        if (!s->pass_torn && s->write_behind && s->write_ahead) {
+            /* The lines that made this pass torn: behind_y/ahead_y are per write */
+            s->pass_torn = true;
+            s->torn_behind = s->behind_y;
+            s->torn_ahead = s->ahead_y;
+        }
         s->pixels_written++;
     }
     if (++s->px > s->ec) {
@@ -398,9 +470,8 @@ static void write_pixels(Co5300State *s, const uint8_t *data, uint32_t len)
 
 static uint32_t read_pixel_bytes(Co5300State *s, uint8_t *out)
 {
-    const bool flip_y = !!(s->madctl & MADCTL_MY) ^ s->mount_flip_y;
-    const uint32_t x = (s->madctl & MADCTL_MX) ? W - 1 - s->px : s->px;
-    const uint32_t y = flip_y ? H - 1 - s->py : s->py;
+    uint32_t x, y;
+    picture_xy(s, s->px, s->py, &x, &y);
     const uint32_t rgb = (s->px < W && s->py < H) ? s->gram[y * W + x] : 0;
     const uint32_t r = (rgb >> 16) & 0xFF, g = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
 
@@ -503,6 +574,7 @@ static void command(Co5300State *s, uint8_t cmd, const uint8_t *d, uint32_t len)
     case 0x2B: set_window(&s->sp, &s->ep, d, len, H, "PASET"); break;
     case 0x2C:
         s->write_behind = s->write_ahead = false;
+        s->behind_y = s->ahead_y = UINT32_MAX;
         s->px = s->sc;
         s->py = s->sp;
         s->carry_n = 0;
@@ -547,6 +619,11 @@ static void read_command(Co5300State *s, uint8_t cmd, uint8_t *out, uint32_t len
     uint32_t n = 1;
 
     scan_advance(s);
+    if (!s->answers_reads) {
+        /* The Waveshare 2.16 board: the panel never drives SIO0, the pull-up reads 0xFF */
+        memset(out, 0xFF, len);
+        return;
+    }
     switch (cmd) {
     case 0x04: r[0] = 0x33; r[1] = 0x11; r[2] = 0x00; n = 3; break;
     case 0x0A:
@@ -791,7 +868,7 @@ static void co5300_realize(DeviceState *dev, Error **errp)
         return;
     }
     set_size(s, s->size);
-    s->total_lines = H + s->vblank_lines;
+    s->total_lines = scan_len(s) + s->vblank_lines;
     s->line_ns = (int64_t)NANOSECONDS_PER_SECOND * 1000 / s->refresh_mhz / s->total_lines;
     s->gram = g_new0(uint32_t, W * H);
     s->shown = g_new0(uint32_t, W * H);
@@ -814,6 +891,7 @@ static void co5300_reset_hold(Object *obj, ResetType type)
     s->frame_start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     s->presented = 0;
     s->pass_torn = s->write_behind = s->write_ahead = false;
+    s->behind_y = s->ahead_y = UINT32_MAX;
     timer_mod(s->scan_timer, s->frame_start_ns + s->line_ns);
 }
 
@@ -829,7 +907,13 @@ static void co5300_init(Object *obj)
 static Property co5300_properties[] = {
     DEFINE_PROP_UINT32("refresh-mhz", Co5300State, refresh_mhz, 60000),
     DEFINE_PROP_UINT32("vblank-lines", Co5300State, vblank_lines, 18),
-    DEFINE_PROP_BOOL("mount-flip-y", Co5300State, mount_flip_y, true),
+    DEFINE_PROP_BOOL("mount-flip-y", Co5300State, mount_flip_y, false),
+    /* The board scans the picture rows top to bottom (MADCTL 0x00: horizontal bands written
+     * top-down at the scan speed do not tear) */
+    DEFINE_PROP_BOOL("scan-columns", Co5300State, scan_columns, false),
+    DEFINE_PROP_BOOL("scan-reverse", Co5300State, scan_reverse, false),
+    /* Off like the real board (no read path to the panel); on: the CO5300 datasheet behaviour */
+    DEFINE_PROP_BOOL("answers-reads", Co5300State, answers_reads, false),
     DEFINE_PROP_UINT32("size", Co5300State, size, W),
     DEFINE_PROP_END_OF_LIST(),
 };

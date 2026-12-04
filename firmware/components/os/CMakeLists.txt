@@ -1,7 +1,7 @@
-idf_component_register(SRCS "anim.c" "assets.c" "bus.c" "clock.c" "frame.c" "lock.c" "pager.c" "power.c" "scene.c" "scroll.c" "settings.c" "slider.c"
+idf_component_register(SRCS "anim.c" "assets.c" "bus.c" "clock.c" "console.c" "frame.c" "lock.c" "pager.c" "power.c" "scene.c" "scroll.c" "settings.c" "slider.c"
                             "shell.c" "storage.c" "wallpaper.c"
                        INCLUDE_DIRS "include"
                        REQUIRES esp_common
                        PRIV_REQUIRES board co5300 cst9220 esp_timer esp_app_format app_update nvs_flash fatfs
-                                     esp_driver_i2c pthread)
+                                     esp_driver_i2c esp_driver_uart esp_driver_usb_serial_jtag pthread)
 target_compile_options(${COMPONENT_LIB} PRIVATE -std=gnu11 -Wextra -Werror)

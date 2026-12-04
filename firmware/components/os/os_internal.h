@@ -1,6 +1,8 @@
 /* Internal interfaces between the OS services (not part of the app API). */
 #pragma once
 
+#include <time.h>
+
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -22,6 +24,18 @@ esp_err_t storage_init(void);
 void storage_usage(uint64_t *total, uint64_t *free);
 /* Set the system clock from the RTC (PCF85063); logs and keeps going on failure */
 void clock_init(void);
+/* Set the clock: system time and the RTC (UTC) */
+void clock_set(time_t utc);
+/* Apply the time zone setting to localtime() */
+void clock_apply_tz(void);
+void console_start(void);
+/* Frame pacing when the panel scan position is unknown: PACE_BURST writes bands as fast as
+ * possible; PACE_RATE_DOWN / _UP write them at the scan speed (row_ns per line), top-down
+ * (default: the board is mounted on its right side and the scan runs top to bottom of the
+ * picture) or bottom-up. Service console "pace" / "rowns" / "madctl", for bring-up. */
+enum { PACE_BURST, PACE_RATE_DOWN, PACE_RATE_UP };
+void frame_set_pacing(int mode, int row_ns);
+void frame_get_pacing(int *mode, int *row_ns);
 /* Battery monitor task (AXP2101): publishes OS_EVT_BATTERY on changes */
 void power_start(void);
 /* Last known state; percent -1 when unknown */
@@ -59,7 +73,9 @@ typedef struct {
 
 void damage_add(damage_t *dmg, int y0, int y1);
 
-/* A band of the screen being drawn: rows [y0, y0 + rows), columns [xs, xe), row stride OS_SCREEN_W */
+/* A band of the screen being drawn: rows [y0, y0 + rows), columns [xs, xe). Row r of the buffer
+ * starts at pixel r * OS_SCREEN_W and holds screen columns [0, OS_SCREEN_W): pixel (x, y) is
+ * buf[(y - y0) * OS_SCREEN_W + x] */
 typedef struct {
     uint16_t *buf;
     int y0, rows;

@@ -484,8 +484,13 @@ def main():
         expect("tap 240 358", {"menu": 0}, "Cancel closes the power menu")
 
         torn = int(re.search(r"torn=(\d+)", ctl.call("stats")).group(1)) - torn0
-        print(f"panel: {torn} torn scan passes over the whole run")
-        if torn:
+        # Like the real board, the panel model may not answer reads: then there is no scan
+        # position (and no TE without the board mod), frames go by the clock and tears are
+        # expected — reported, not failed (docs/BRINGUP.md, docs/hw/TE_MOD.md)
+        unsynced = "does not answer reads" in open(log, errors="replace").read()
+        print(f"panel: {torn} torn scan passes over the whole run"
+              + (" (no scan sync on this board: expected)" if unsynced else ""))
+        if torn and not unsynced:
             failures.append(f"{torn} torn scan passes during the animations")
 
         # Restart from the power menu: the firmware boots again (settings flushed first)

@@ -158,9 +158,10 @@ void cst9220_set_touch(DeviceState *dev, bool down, int x, int y)
     if (down) {
         x = MIN(MAX(x, 0), CST9220_RES - 1);
         y = MIN(MAX(y, 0), CST9220_RES - 1);
-        /* Inverse of the BSP mapping disp_x = y_raw, disp_y = 480 - x_raw */
-        s->x_raw = CST9220_RES - y;
-        s->y_raw = x;
+        /* Inverse of the firmware mapping (cst9220.c): with the picture turned a quarter turn
+         * (MADCTL 0x00) the display coordinates are the raw ones */
+        s->x_raw = x;
+        s->y_raw = y;
     }
     s->finger_down = down;
     if (!s->booted) {

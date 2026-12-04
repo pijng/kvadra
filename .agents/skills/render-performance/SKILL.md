@@ -20,6 +20,16 @@ tracking (only changed rows are sent) is what makes most frames cheap — protec
 5. `settings_flush()` after the frame: flash writes stall both cores' caches — never write
    flash inside a frame.
 
+## On the real board (no scan position)
+
+The panel cannot be read and TE is not wired (`docs/BRINGUP.md`, `docs/hw/TE_MOD.md`). The board
+is mounted on its right side: with MADCTL 0x00 the picture is upright and the scan runs top to
+bottom, so the frame goes out as horizontal bands (32 rows, core 1 the left half, core 0 the
+right) written top-down at the scan speed (PACE_RATE_DOWN; `s_row_ns`, ~510 lines per pass
+assumed). Band pacing only applies while there is no scan position; once reads work, frames start
+in the scan window instead. The emulator runs both cores serially in virtual time: do not judge
+two-core schemes there, measure on the board (`STATS` over USB, `tools/console.py`).
+
 ## Cost model (measured in the emulator, kcycles per full-screen layer)
 
 | Operation                                   | Cost              | Notes                                           |

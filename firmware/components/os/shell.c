@@ -1210,6 +1210,9 @@ static void events_update(void)
                 bar_layout();
             } else if (!strcmp(e.key, OS_SETTING_BRIGHTNESS)) {
                 os_slider_set(s.bright, e.value);     /* the panel follows in lock_frame */
+            } else if (!strcmp(e.key, OS_SETTING_TZ)) {
+                clock_apply_tz();
+                bar_time();
             } else if (!strcmp(e.key, OS_SETTING_VOLUME)) {
                 os_slider_set(s.volume, e.value);
             }
@@ -1413,6 +1416,7 @@ esp_err_t os_start(const os_config_t *config)
         config->storage_ready();    /* installed apps register here (os_app_register) */
     }
     clock_init();
+    console_start();
     ESP_RETURN_ON_ERROR(wallpaper_init(), TAG, "wallpaper");
     power_start();
     s.full = heap_caps_malloc((size_t)W * H * 2, MALLOC_CAP_SPIRAM);

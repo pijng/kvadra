@@ -1,4 +1,6 @@
-/* System time from the PCF85063 RTC at boot (UTC). */
+/* System time from the PCF85063 RTC at boot (the RTC keeps UTC), the time zone from settings. */
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
 #include <time.h>
@@ -17,15 +19,57 @@ static int bcd(uint8_t v)
     return (v >> 4) * 10 + (v & 0x0F);
 }
 
-void clock_init(void)
+static uint8_t to_bcd(int v)
 {
-    i2c_master_dev_handle_t dev;
+    return (uint8_t)((v / 10) << 4 | v % 10);
+}
+
+static bool rtc_open(i2c_master_dev_handle_t *dev)
+{
     const i2c_device_config_t cfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .device_address = BOARD_I2C_ADDR_PCF85063,
         .scl_speed_hz = BOARD_I2C_HZ,
     };
-    if (!board_i2c_bus() || i2c_master_bus_add_device(board_i2c_bus(), &cfg, &dev) != ESP_OK) {
+    return board_i2c_bus() && i2c_master_bus_add_device(board_i2c_bus(), &cfg, dev) == ESP_OK;
+}
+
+void clock_apply_tz(void)
+{
+    /* POSIX TZ: the sign is west of UTC ("UTC-3" = 3 hours east) */
+    const int m = os_setting_get(OS_SETTING_TZ, OS_TZ_DEFAULT);
+    char tz[24];
+    snprintf(tz, sizeof(tz), "UTC%c%d:%02d", m > 0 ? '-' : '+', abs(m) / 60, abs(m) % 60);
+    setenv("TZ", tz, 1);
+    tzset();
+}
+
+void clock_set(time_t utc)
+{
+    const struct timeval tv = { .tv_sec = utc };
+    settimeofday(&tv, NULL);
+    struct tm tm;
+    gmtime_r(&utc, &tm);
+    i2c_master_dev_handle_t dev;
+    if (rtc_open(&dev)) {
+        const uint8_t w[8] = { REG_SECONDS, to_bcd(tm.tm_sec), to_bcd(tm.tm_min), to_bcd(tm.tm_hour),
+                               to_bcd(tm.tm_mday), (uint8_t)tm.tm_wday, to_bcd(tm.tm_mon + 1),
+                               to_bcd(tm.tm_year - 100) };
+        if (i2c_master_transmit(dev, w, sizeof(w), 50) != ESP_OK) {
+            ESP_LOGW(TAG, "RTC write failed");
+        }
+        i2c_master_bus_rm_device(dev);
+    }
+    char buf[32];
+    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm);
+    ESP_LOGI(TAG, "time set: %s UTC", buf);
+}
+
+void clock_init(void)
+{
+    clock_apply_tz();
+    i2c_master_dev_handle_t dev;
+    if (!rtc_open(&dev)) {
         ESP_LOGW(TAG, "no RTC");
         return;
     }
@@ -49,9 +93,11 @@ void clock_init(void)
         .tm_mon = bcd(t[5] & 0x1F) - 1,
         .tm_year = bcd(t[6]) + 100,
     };
+    /* mktime works in local time: convert in UTC, then restore the zone */
     setenv("TZ", "UTC0", 1);
     tzset();
     const struct timeval tv = { .tv_sec = mktime(&tm) };
+    clock_apply_tz();
     settimeofday(&tv, NULL);
     char buf[32];
     strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm);

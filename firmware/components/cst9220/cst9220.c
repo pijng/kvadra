@@ -136,9 +136,13 @@ static void reader_task(void *arg)
         if (pressed) {
             const int x_raw = (b[1] << 4) | (b[3] >> 4);
             const int y_raw = (b[2] << 4) | (b[3] & 0x0F);
-            /* Panel mounting (BSP: swap_xy, mirror_y). */
-            last_x = clamp_coord(y_raw);
-            last_y = clamp_coord(BOARD_LCD_HEIGHT - x_raw);
+            /* Panel mounting as on the board: the picture is turned a quarter turn (MADCTL
+             * 0x00, co5300.c), which puts the controller's raw axes along the picture axes.
+             * The former base mapping (x = W-1-y_raw, y = x_raw) composed with the
+             * three-quarter turn it needed in the old orientation is the identity
+             * (x = x_raw, y = y_raw). */
+            last_x = clamp_coord(x_raw);
+            last_y = clamp_coord(y_raw);
         }
         smp.x = last_x;
         smp.y = last_y;

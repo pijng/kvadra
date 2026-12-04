@@ -727,6 +727,10 @@ static void draw_rect(const band_t *b, const os_node_t *n, const render_ctx_t *c
 static void copy_doubled(uint16_t *row, const uint16_t *src_row, int sx0, int xs, int xe, int sy,
                          const render_ctx_t *ctx)
 {
+    if (xs >= xe) {
+        return;     /* an empty span (e.g. a rounded edge entirely outside the band): the pair
+                     * loop below would step i back and write left of xs */
+    }
     const uint32_t rp = (uint32_t)(sy & 3) << 2;     /* dither phase row (source coordinates) */
     const tint_lut_t *t = ctx->lut;
     int i = xs;

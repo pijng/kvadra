@@ -84,6 +84,9 @@ Parse with `emu_smoke.stats_fields(line)`; match whole lines with `emu_smoke.STA
 - One `missed=1` at an app transition = the snapshot frame (known, ~30 ms, no tear).
 - Tests start from a fresh image: NVS erased, /storage restored from `firmware/build/storage.bin`
   (installed WASM apps), so runs do not depend on earlier interactive sessions.
+- The CO5300 model does not answer reads by default (like the real board, `answers-reads=off`):
+  no scan position, frames paced by the clock, tears expected — the smoke test reports the
+  torn count instead of failing when the firmware logs "does not answer reads".
 - A torn pass prints `co5300: torn pass at N ms: rows written behind the scan (e.g. A) and ahead
   of it (e.g. B)` to `qemu.log` (virtual ms ≈ firmware log time): match it to the STATS second
   and the step. Four torn passes at ~2.0–2.6 s are the boot splash (counted before `torn0`).

@@ -94,7 +94,10 @@ that apps should use means adding a native there (handles, not pointers; validat
 ## Workflow (user preference)
 
 Delegate component layout and bug fixes to the fast model: `task` with `agent: "sonic"` and a
-precise spec (files, function contract, call sites, acceptance). Keep design decisions and
+precise spec (files, function contract, call sites, acceptance). Point the agent at its skill file
+in the task text (it may not load project skills by itself): `.agents/skills/kit-layout/SKILL.md`
+(layout/fixes), `wasm-app-dev` (WASM apps / host API), `wakeword-training` (wake word stand),
+`tech-research` (external project analysis). Keep design decisions and
 verification here: build, smoke, screenshots and frame stats after the agent returns.
 
 Lock screen, sleep and power menu live in os/lock.c (layer under the shade + top layer over the

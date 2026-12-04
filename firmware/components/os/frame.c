@@ -1,7 +1,8 @@
 /*
  * Frame loop: one frame per panel scan pass. Shell logic (input, apps, animations), then
- * scene_prepare, then only the damaged rows are rendered in bands on two cores and sent by the
- * co5300 driver.
+ * scene_prepare, then only the damage is rendered in bands on two cores and sent by the co5300
+ * driver. Without a scan position the bands of a frame go out at the scan speed, top to bottom
+ * in the board's orientation (see the pacing comment below).
  */
 #include <pthread.h>
 
@@ -53,16 +54,84 @@ static uint32_t s_frames_drawn;
  */
 static uint16_t s_scan_lines = H;   /* scan lines per pass incl. blanking, learnt from reads */
 
+/* Scan position reads that never change (a panel that answers reads with a constant) mean there
+ * is no scan position to pace by: frames then go by the clock, ~60 Hz */
+#define STUCK_READS         40
+static bool s_timer_pacing;
+
+/* Band pacing without a scan position (frame_set_pacing): the scan time of one line, assumed
+ * 60 Hz and ~510 lines per pass (480 + blanking; the datasheet leaves the porches open; 510
+ * looked best on the board, 498 and 530 tore more). The board is mounted on its right side, so
+ * with MADCTL 0x00 the scan runs top to bottom of the picture: writing the bands in that order
+ * (PACE_RATE_DOWN) keeps the write front on the scan line and is the default. */
+static int s_pace_mode = PACE_RATE_DOWN;
+static int s_row_ns = 1000000000 / (60 * 510);
+
+void frame_set_pacing(int mode, int row_ns)
+{
+    if (mode >= PACE_BURST && mode <= PACE_RATE_UP) {
+        s_pace_mode = mode;
+    }
+    if (row_ns >= 20000 && row_ns <= 50000) {
+        s_row_ns = row_ns;
+    }
+}
+
+void frame_get_pacing(int *mode, int *row_ns)
+{
+    *mode = s_pace_mode;
+    *row_ns = s_row_ns;
+}
+
+/* Until the given time: sleeps whole ticks, spins the last stretch (sub-millisecond accuracy) */
+static void pace_until(int64_t t)
+{
+    int64_t left = t - esp_timer_get_time();
+    if (left > 2000) {
+        vTaskDelay(pdMS_TO_TICKS((left - 1000) / 1000));
+    }
+    while (esp_timer_get_time() < t) {
+    }
+}
+
+static uint16_t wait_timer(void)
+{
+    static int64_t next;
+    const int64_t now = esp_timer_get_time();
+    if (next == 0 || now - next > 100000) {
+        next = now;
+    }
+    next += 16667;
+    const int64_t wait_us = next - now;
+    if (wait_us > 1000) {
+        vTaskDelay(pdMS_TO_TICKS((wait_us + 999) / 1000));
+    }
+    return 0;
+}
+
 static uint16_t wait_scan_window(void)
 {
     static bool armed = true;       /* the scan has left the window since the last frame */
+    static uint16_t last = 0xFFFF;
+    static int same;
     uint16_t line = 0;
 
+    if (s_timer_pacing) {
+        return wait_timer();
+    }
     for (;;) {
         if (co5300_read_scanline(&line) != ESP_OK) {
-            /* No scan position: fall back to plain 60 Hz pacing */
-            vTaskDelay(pdMS_TO_TICKS(16));
-            return 0;
+            /* No scan position (the panel does not answer reads): pace by the clock */
+            s_timer_pacing = true;
+            return wait_timer();
+        }
+        same = line == last ? same + 1 : 0;
+        last = line;
+        if (same >= STUCK_READS) {
+            s_timer_pacing = true;
+            ESP_LOGW(TAG, "panel scan line reads stay at %u: frames paced by the clock (tearing possible)",
+                     line);
+            return wait_timer();
         }
         if (line + 1 > s_scan_lines) {
             s_scan_lines = line + 1;
@@ -83,11 +152,12 @@ static uint16_t wait_scan_window(void)
     }
 }
 
-/* The scan is still in the start window (true when the scan position cannot be read) */
+/* The scan is still in the start window (true when the scan position cannot be used) */
 static bool scan_in_window(void)
 {
     uint16_t line;
-    return co5300_read_scanline(&line) != ESP_OK || (line >= SCAN_START && line < SCAN_START_END);
+    return s_timer_pacing || co5300_read_scanline(&line) != ESP_OK ||
+           (line >= SCAN_START && line < SCAN_START_END);
 }
 
 /* ---- two-core rendering: core 1 draws the left half of each band, core 0 the right ---- */
@@ -200,13 +270,24 @@ static void ui_task(void *arg)
             scanline = wait_scan_window();
         }
 
-        for (int y = dmg.y0; y < dmg.y1; y += band) {
+        int rows_sent = 0;
+        int64_t t1 = t0;
+        /* Without a scan position, write at the scan's own speed: the write front and the
+         * scan line then move together and do not cross whatever the (unknown) phase is */
+        const bool rate = s_timer_pacing && s_pace_mode != PACE_BURST;
+        const bool up = rate && s_pace_mode == PACE_RATE_UP;
+        const int64_t ts = esp_timer_get_time();
+        for (int i = 0, n = (dmg.y1 - dmg.y0 + band - 1) / band; i < n; i++) {
+            const int y = up ? dmg.y0 + (n - 1 - i) * band : dmg.y0 + i * band;
             const int h = y + band > dmg.y1 ? dmg.y1 - y : band;
             const int64_t a = esp_timer_get_time();
             uint16_t *buf = co5300_band_acquire();
             const int64_t b = esp_timer_get_time();
             render_band(buf, y, h);
             const int64_t c = esp_timer_get_time();
+            if (rate) {
+                pace_until(ts + (int64_t)i * band * s_row_ns / 1000);
+            }
             co5300_band_submit(buf, 0, y, W, h);
             win_acquire_us += b - a;
             win_render_us += c - b;
@@ -214,16 +295,17 @@ static void ui_task(void *arg)
         }
         const int64_t drain0 = esp_timer_get_time();
         co5300_wait_idle();
-        const int64_t t1 = esp_timer_get_time();
+        t1 = esp_timer_get_time();
+        win_drain_us += t1 - drain0;
+        rows_sent = dmg.y1 - dmg.y0;
         /* The gap before the next pass: flash writes stall both cores, so they go here */
         settings_flush();
 
         win_ticks++;
-        if (dmg.y1 > dmg.y0) {
+        if (rows_sent > 0) {
             s_frames_drawn++;
             win_drawn++;
-            win_rows += dmg.y1 - dmg.y0;
-            win_drain_us += t1 - drain0;
+            win_rows += rows_sent;
             win_busy_us += t1 - t0;
             win_max_us = t1 - t0 > win_max_us ? t1 - t0 : win_max_us;
         }
@@ -241,7 +323,8 @@ static void ui_task(void *arg)
                    (double)s_fps, win_busy_us / 1000.0 / n, scanline, (unsigned long)cst9220_report_count(),
                    cur.down ? 1 : 0, cur.x, cur.y, win_acquire_us / 1000.0 / n, win_render_us / 1000.0 / n,
                    win_submit_us / 1000.0 / n, win_drain_us / 1000.0 / n, win_max_us / 1000.0,
-                   (unsigned long)win_drawn, win_rows / n, (unsigned long)win_missed, (unsigned long)win_late, shell);
+                   (unsigned long)win_drawn, win_rows / n, (unsigned long)win_missed,
+                   (unsigned long)win_late, shell);
             fflush(stdout);
             win_start = t1;
             win_ticks = win_drawn = win_missed = win_late = 0;

@@ -6,3 +6,5 @@ emulator/qemu-src/
 emulator/build/
 emulator/.venv/
 emulator/state/
+wakeword/work/
+hw/factory_flash.bin
