@@ -77,6 +77,8 @@ typedef enum {
     OS_EVT_WIFI,                /* value = os_wifi_state_t: the connection state changed */
     OS_EVT_WIFI_SCAN_DONE,      /* value = number of networks found (os_wifi_scan_results) */
     OS_EVT_BT_SCAN_DONE,        /* value = number of devices found (os_bt_scan_results) */
+    OS_EVT_VOICE_ACTIVITY,      /* speech-level sound at the microphone (at most ~4 per second while it
+                                   lasts); value = level 0..255 */
     OS_EVT_WAKE_WORD,           /* «Квадра» heard: value = averaged probability 0..255, key = "kvadra".
                                    The system opens the assistant app ("kvadra") */
 } os_event_id_t;
@@ -224,6 +226,8 @@ typedef struct {
 void os_app_launch(const char *id);
 /* Leave the foreground app (it keeps running) and go to the home screen */
 void os_app_home(void);
+/* Quit the calling app: it goes home (if in front) and then closes, gone from the switcher too */
+void os_app_quit(const char *id);
 /* Registered apps, in registration order */
 size_t os_app_list(const os_app_t **out, size_t max);
 const os_app_t *os_app_foreground(void);

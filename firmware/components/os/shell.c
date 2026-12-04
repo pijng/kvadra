@@ -125,6 +125,7 @@ static struct {
     uint32_t use_counter;
     const os_app_t *pending_launch;
     bool pending_home;
+    const os_app_t *pending_quit;   /* closes once its trip home is over */
 
     /* status bar */
     os_node_t *bar, *time, *wifi, *wifi2, *wifi1, *bt, *mic_off, *pct, *batt, *fill, *bolt;
@@ -213,6 +214,18 @@ void os_app_launch(const char *id)
         }
     }
     ESP_LOGW(TAG, "no app %s", id);
+}
+
+void os_app_quit(const char *id)
+{
+    for (size_t i = 0; i < s.napps; i++) {
+        if (!strcmp(s.apps[i]->id, id)) {
+            s.pending_quit = s.apps[i];
+            if (s.fg && s.fg->app == s.apps[i]) {
+                s.pending_home = true;
+            }
+        }
+    }
 }
 
 void os_app_home(void)
@@ -517,6 +530,16 @@ static void apply_app_requests(void)
     if (s.pending_home) {
         s.pending_home = false;
         go_home();
+    }
+    /* Quit: after the shrink home (its picture is a snapshot), the instance goes */
+    if (s.pending_quit && s.tr_kind == TR_NONE) {
+        inst_t *in = find_inst(s.pending_quit);
+        if (in && s.fg != in) {
+            close_app(in);
+        }
+        if (!in || s.fg != in) {
+            s.pending_quit = NULL;
+        }
     }
     if (s.pending_launch) {
         const os_app_t *app = s.pending_launch;

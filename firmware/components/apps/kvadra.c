@@ -45,7 +45,11 @@ enum { MODE_IDLE, MODE_APPEAR, MODE_PERK };
 static const uint8_t APPEAR_PCT[] = { 55, 63, 71, 78, 85, 90, 95, 98, 100, 102, 103, 102, 101, 100, 100 };
 static const uint8_t PERK_PCT[] = { 100, 104, 107, 109, 110, 110, 109, 107, 105, 102, 100 };
 
+/* Seconds without speech after which the assistant leaves (Siri/Alice-like: a few seconds) */
+#define QUIET_CLOSE_S       6
+
 static struct {
+    int quiet_s;                    /* seconds without speech while in front */
     os_node_t *clock;           /* hidden 1x1 node: the one-frame animation chain rides on it */
     os_node_t *eye[2];          /* eye group, the node that drifts */
     os_node_t *eye_rect[2];
@@ -273,10 +277,15 @@ static void destroy(void)
 
 static void event(const os_event_t *e)
 {
+    if (e->id == OS_EVT_VOICE_ACTIVITY) {
+        s.quiet_s = 0;
+        return;
+    }
     if (e->id == OS_EVT_WAKE_WORD) {
         if (strcmp(e->key, "kvadra") || !s.clock) {
             return;
         }
+        s.quiet_s = 0;
         s.want_perk = true;
         chain_start();                      /* perks now, or once the launch brings us forward */
         return;
@@ -285,7 +294,14 @@ static void event(const os_event_t *e)
         return;
     }
     if (os_app_foreground() != &app_kvadra) {
+        s.quiet_s = 0;
         return;                             /* paused in the background */
+    }
+    /* Nobody speaks: leave, and be gone from the switcher too */
+    if (++s.quiet_s >= QUIET_CLOSE_S) {
+        s.quiet_s = 0;
+        os_app_quit("kvadra");
+        return;
     }
 
     if (s.drift_in > 0 && --s.drift_in == 0) {

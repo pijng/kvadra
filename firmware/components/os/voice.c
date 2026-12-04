@@ -242,6 +242,32 @@ static void listen_stop(void)
     ESP_LOGI(TAG, "stopped");
 }
 
+/*
+ * Speech activity for apps (the assistant closes when nobody speaks): a block whose mean
+ * amplitude is above the room noise. Published at most every 250 ms while it lasts.
+ */
+#define ACTIVITY_LEVEL      400         /* mean |sample| (~-38 dBFS at 24 dB gain); voice log shows it */
+#define ACTIVITY_PERIOD_US  250000
+
+static void activity(const int16_t *pcm)
+{
+    static int64_t last_us;
+    uint32_t sum = 0;
+    for (int i = 0; i < BLOCK_SAMPLES; i++) {
+        sum += (uint32_t)(pcm[i] < 0 ? -pcm[i] : pcm[i]);
+    }
+    const uint32_t level = sum / BLOCK_SAMPLES;
+    const int64_t now = esp_timer_get_time();
+    if (level < ACTIVITY_LEVEL || now - last_us < ACTIVITY_PERIOD_US) {
+        return;
+    }
+    last_us = now;
+    if (s_log) {
+        ESP_LOGI(TAG, "voice activity level=%lu", (unsigned long)level);
+    }
+    os_publish(&(os_event_t){ .id = OS_EVT_VOICE_ACTIVITY, .value = (int32_t)(level > 255 * 64 ? 255 : level / 64) });
+}
+
 /* One 10 ms block: read, features, model. A failed read is logged once per streak and backed
  * off so a missing/stopped capture does not flood the log or spin the task. */
 static void listen_block(void)
@@ -260,6 +286,7 @@ static void listen_block(void)
     s_fail_logged = false;
     s_fail_streak = 0;
 
+    activity(s_pcm);
     if (voice_features_feed(s_pcm, s_frame)) {
         s_frames++;
         inference_result(voice_model_push(s_frame), false);
