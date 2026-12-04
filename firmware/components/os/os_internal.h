@@ -52,6 +52,7 @@ void power_dump(void);
 /* The chip has a radio (false in the emulator: no factory MAC) */
 bool radio_present(void);
 void wifi_start(void);
+esp_err_t net_start(void);
 void wifi_set_enabled(bool on);
 void bt_start(void);
 void bt_set_enabled(bool on);
@@ -70,7 +71,7 @@ esp_err_t voice_features_init(void);
 void voice_features_free(void);
 bool voice_features_feed(const int16_t *pcm160, int8_t out[40]);
 
-/* Model (voice_model.cc, C ABI): the streaming kvadra.tflite embedded in flash, arena in PSRAM.
+/* Model (voice_model.cc, C ABI): the streaming wake word model (wake_model.h) embedded in flash, arena in PSRAM.
  * push() takes one feature frame; every 3rd frame it invokes and returns the probability 0..255
  * (else -1). reset() clears the streaming state. */
 esp_err_t voice_model_init(void);

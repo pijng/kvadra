@@ -1,4 +1,4 @@
-idf_component_register(SRCS "launcher.c" "settings.c" "kvadra.c"
+idf_component_register(SRCS "launcher.c" "settings.c" "andromeda.c"
                        INCLUDE_DIRS "include"
                        REQUIRES os
                        PRIV_REQUIRES esp_timer)

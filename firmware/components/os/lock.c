@@ -37,6 +37,7 @@ static const char *TAG = "os.lock";
 #define AOD_PERCENT         80          /* AOD panel brightness, % of the user's brightness */
 #define AOD_MIN_BRIGHTNESS  90
 #define AOD_COLOR           OS_RGB(232, 232, 232)   /* near white (exact in RGB565) */
+#define AOD_SKY             0           /* starry sky on the AOD: off for now (battery), the code stays; 1 = on */
 
 /* Lock screen layout */
 #define DATE_Y              72
@@ -283,7 +284,9 @@ void lock_create_top(os_node_t *parent)
     L.cover = os_node_rect(parent, 0, 0, W, H, 0, OS_RGB(0, 0, 0));   /* opaque, shown only asleep */
     os_node_set_visible(L.cover, false);
     L.aod = os_node_group(parent, 0, 0);
-    sky_create(L.aod);
+    if (AOD_SKY) {
+        sky_create(L.aod);
+    }
     clock_nodes(L.aod, AOD_COLOR, AOD_COLOR, &L.aod_date, &L.aod_clock);
     os_node_set_visible(L.aod, false);
     L.last_input_us = esp_timer_get_time();
@@ -566,7 +569,7 @@ void lock_frame(float dt)
         set_brightness((int)lroundf(full * L.level.x * L.level.x));
     }
 
-    if (L.asleep && L.disp == DISP_AOD) {
+    if (AOD_SKY && L.asleep && L.disp == DISP_AOD) {
         sky_step(dt);
     }
 

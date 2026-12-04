@@ -10,6 +10,12 @@ builds/flashes/runs the emulator, and stays inside the named files. The parent d
 shared files, builds and verifies. If the provider fails with `unknown certificate verification
 error`, retry — it is transient.
 
+## Project rule (user's choice)
+
+All code writing and research go to sonic. The main agent keeps the serious part: planning and
+contracts, review, builds, flashing, verification on the emulator and the board, re-checks.
+Small integration glue (CMake, os.h contract lines, one-line hooks) may stay with the parent.
+
 ## Parent: write the task
 
 Use `task` with `agent: "sonic"`. One task = one screen/component/fix; files must be disjoint

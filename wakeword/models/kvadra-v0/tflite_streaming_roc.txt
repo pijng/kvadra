@@ -1,4 +1,0 @@
-AUC 0.00099
-Cutoff 0.05: frr=0.0007; faph=0.000
-Cutoff 0.01: frr=0.0003; faph=1.980
-Cutoff 0.01: frr=0.0000; faph=2.000

@@ -1,6 +1,6 @@
 /* Feature frontend for the wake word service: 16 kHz mono int16 PCM -> 40 int8 values every
- * 10 ms, with exactly the configuration the kvadra-v1 model was trained with
- * (docs/research/wakeword-runtime.md, sections 2.1-2.4).
+ * 10 ms, with exactly the configuration the microWakeWord models were trained with
+ * (docs/research/wakeword.md, «Что стоит на плате»).
  *
  * The frontend is the vendored esp-micro-speech-features v1.2.3 (components/micro_speech_features,
  * built with USE_ESP32): its window/FFT/filterbank/PCAN tables and scratch buffers are allocated

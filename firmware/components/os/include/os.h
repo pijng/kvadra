@@ -79,8 +79,11 @@ typedef enum {
     OS_EVT_BT_SCAN_DONE,        /* value = number of devices found (os_bt_scan_results) */
     OS_EVT_VOICE_ACTIVITY,      /* speech-level sound at the microphone (at most ~4 per second while it
                                    lasts); value = level 0..255 */
-    OS_EVT_WAKE_WORD,           /* «Квадра» heard: value = averaged probability 0..255, key = "kvadra".
-                                   The system opens the assistant app ("kvadra") */
+    OS_EVT_NET_DONE,            /* HTTP(S) request finished: value = request id (os_net_result) */
+    OS_EVT_NET_WS,              /* WebSocket state/frames: value = id, key = "open"|"msg"|"closed"|"error" */
+    OS_EVT_WAKE_WORD,           /* wake word heard: value = averaged probability 0..255, key = the
+                                   configured model's key ("andromeda"). The system opens the
+                                   assistant app ("andromeda") */
 } os_event_id_t;
 
 #define OS_BATTERY_CHARGING 0x100
@@ -303,6 +306,58 @@ void os_bt_scan(int seconds);
 size_t os_bt_scan_results(os_bt_device_t *out, size_t max);
 /* This device's Bluetooth address as text, "" when Bluetooth is off */
 void os_bt_get_address(char out[18]);
+
+/* ---- network: HTTP(S) requests and WebSockets (need Wi-Fi CONNECTED) ---- */
+
+typedef enum {
+    OS_NET_OK = 0,
+    OS_NET_ERR_ARG = -1,        /* bad method/url/arguments */
+    OS_NET_ERR_STATE = -2,      /* Wi-Fi is not connected, or the net service is not running */
+    OS_NET_ERR_BUSY = -3,       /* 4 requests outstanding or the queue is full */
+    OS_NET_ERR_TIMEOUT = -4,
+    OS_NET_ERR_CANCELED = -5,
+    OS_NET_ERR_FAIL = -6,       /* DNS/TCP/TLS/HTTP failure */
+} os_net_err_t;
+
+#define OS_NET_MAX_BODY (256 * 1024)
+
+typedef struct {
+    int status;                 /* HTTP status, or a negative os_net_err_t */
+    const void *body;           /* PSRAM, valid until os_net_free */
+    size_t len;
+    bool truncated;             /* body cut at OS_NET_MAX_BODY (or the peer stalled mid-body) */
+    uint32_t elapsed_ms;
+} os_net_result_t;
+
+/* Queue an HTTP(S) request (method NULL = GET; headers "K: V\r\n" or NULL; body may be NULL).
+ * Returns the request id (> 0) or a negative os_net_err_t at once. OS_EVT_NET_DONE (value = id)
+ * when finished; read with os_net_result, release with os_net_free. Max 4 outstanding. */
+int os_net_request(const char *method, const char *url, const char *headers, const void *body, size_t body_len);
+/* Response of a finished request; false while it runs or after free */
+bool os_net_result(int id, os_net_result_t *out);
+/* Ask the worker to stop (the event follows, status OS_NET_ERR_CANCELED); the id stays until free */
+void os_net_cancel(int id);
+/* Release the request/response (cancels and frees in the background if it is still running);
+ * also releases a closed WebSocket */
+void os_net_free(int id);
+
+typedef enum {
+    OS_NET_WS_PENDING = 0,
+    OS_NET_WS_CONNECTING,
+    OS_NET_WS_OPEN,
+    OS_NET_WS_CLOSED,
+    OS_NET_WS_ERROR,
+} os_net_ws_state_t;
+
+/* Open ws:// or wss:// (headers as for requests); returns the id or a negative os_net_err_t.
+ * Connection progress via OS_EVT_NET_WS; on "msg" drain with os_net_ws_recv until it returns 0. */
+int os_net_ws_open(const char *url, const char *headers);
+/* Queue one frame (text or binary); 0 queued, negative error. Send failures surface as a state change */
+int os_net_ws_send(int id, const void *data, size_t len, bool binary);
+/* Next received chunk: bytes copied (0 = nothing, -1 = cap too small, frame kept), sets *binary */
+int os_net_ws_recv(int id, void *buf, size_t cap, bool *binary);
+void os_net_ws_close(int id);
+os_net_ws_state_t os_net_ws_state(int id);
 
 /* ---- system status ---- */
 

@@ -1299,7 +1299,7 @@ static void events_update(void)
         } else if (e.id == OS_EVT_WAKE_WORD) {
             lock_wake_open();
             lock_activity();
-            os_app_launch("kvadra");
+            os_app_launch("andromeda");
         } else if (e.id == OS_EVT_TIME_TICK) {
             bar_time();
         }
@@ -1521,6 +1521,7 @@ esp_err_t os_start(const os_config_t *config)
     power_start();
     wifi_start();
     bt_start();
+    net_start();
     voice_start();
     s.full = heap_caps_malloc((size_t)W * H * 2, MALLOC_CAP_SPIRAM);
     ESP_RETURN_ON_FALSE(s.full, ESP_ERR_NO_MEM, TAG, "transition picture");

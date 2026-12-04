@@ -1,5 +1,6 @@
 /*
- * Wake word service: listens for «Квадра» while OS_SETTING_MIC is on.
+ * Wake word service: listens for the configured wake word (wake_model.h) while OS_SETTING_MIC
+ * is on.
  *
  * One long-lived "voice" task (core 0, prio 2, 4 KB internal stack) owns the audio capture,
  * the feature frontend and the streaming model. The UI task only enqueues a command; the heavy
@@ -11,7 +12,7 @@
  * Capture: audio_read() gives 160 mono int16 samples (10 ms). Each block goes to the frontend;
  * every feature frame (10 ms) goes to the model, which invokes every third frame (30 ms) and
  * returns a uint8 probability. Detection uses the mean of the last 5 probabilities against the
- * cutoff from the model manifest, after a warm-up and with a cooldown.
+ * cutoff from wake_model.h, after a warm-up and with a cooldown.
  *
  * Internal buffers are deliberately tiny: the 320 B PCM block and the 40 B feature frame are
  * static, the 5-byte probability window is static; no WAV-sized arrays live on the stack.
@@ -29,6 +30,7 @@
 #include "freertos/task.h"
 
 #include "os_internal.h"
+#include "wake_model.h"
 
 #define TAG                 "os.voice"
 
@@ -36,10 +38,6 @@
 #define BLOCK_BYTES         (BLOCK_SAMPLES * 2)
 #define WINDOW_SIZE         5                   /* manifest "sliding_window_size" */
 #define READ_TIMEOUT_MS     100
-
-/* wakeword/models/kvadra-v1/kvadra.json: "probability_cutoff": 0.99, and the trainer/ESPHome
- * quantise it as int(0.99 * 255) = 252. Detection fires when the 5-probability mean reaches it. */
-#define CUTOFF_DEFAULT      252
 
 /* §1.5: ESPHome ignores the first MIN_SLICES_BEFORE_DETECTION = 100 inferences, i.e. 3 s at one
  * inference per 30 ms. The window is still filled meanwhile. */
@@ -83,8 +81,8 @@ static TaskHandle_t s_task;
 /* Shared with the UI/console tasks (single word reads/writes are atomic on the ESP32). */
 static volatile bool s_want;                    /* OS_SETTING_MIC (last requested state) */
 static volatile voice_state_t s_state;
-static volatile int s_cutoff = CUTOFF_DEFAULT;
-static volatile bool s_log;                     /* print p on every inference */
+static volatile int s_cutoff = WAKE_MODEL_CUTOFF;
+static volatile bool s_log;                     /* print p and the activity level */
 static volatile bool s_abort_replay;            /* mic turned off while replaying */
 static volatile uint32_t s_inferences;
 static volatile uint32_t s_detections;
@@ -181,7 +179,7 @@ static void inference_result(int p, bool replay)
                      (unsigned)(s_frames - s_replay_base), avg);
         } else {
             os_event_t ev = { .id = OS_EVT_WAKE_WORD, .value = avg };
-            memcpy(ev.key, "kvadra", sizeof "kvadra");
+            memcpy(ev.key, WAKE_MODEL_KEY, sizeof WAKE_MODEL_KEY);
             os_publish(&ev);
             ESP_LOGI(TAG, "detected avg=%d", avg);
         }
@@ -224,8 +222,7 @@ static void listen_start(void)
     reset_session();
     s_state = VOICE_LISTENING;
     s_retry_at_us = 0;
-    ESP_LOGI(TAG, "listening (cutoff %d, warm-up %d inferences, arena %u B)", s_cutoff,
-             WARMUP_INFERENCES, (unsigned)s_arena_used);
+    ESP_LOGI(TAG, "listening (cutoff %d, warm-up %d inferences)", s_cutoff, WARMUP_INFERENCES);
 }
 
 /* Reverse order of the start: model, features, capture. */
@@ -243,28 +240,71 @@ static void listen_stop(void)
 }
 
 /*
- * Speech activity for apps (the assistant closes when nobody speaks): a block whose mean
- * amplitude is above the room noise. Published at most every 250 ms while it lasts.
+ * Speech activity for apps (the assistant closes when nobody speaks).
+ *
+ * A fixed level cannot work: the ES7210 gain and the room set the scale, so the detector tracks a
+ * noise floor instead. The floor is a per-block EMA of the level with a slow (~2 s) rise and a fast
+ * (~0.2 s) fall, so it follows the quiet room and drops as soon as the room goes quiet. The rise is
+ * skipped inside a speech run: with an unconditional 2 s rise the floor climbed past level / 2.5
+ * after ~0.65 s of non-stop speech, which is exactly the "closes although the user talks" bug.
+ * Speech must beat 2.5x the floor, or ACTIVITY_MIN for a digitally silent room, for ACTIVITY_HITS
+ * blocks inside a sliding ~100 ms window, which rejects single clicks. Events go out at most every
+ * 250 ms while speech lasts; with the voice log on the three numbers print every 250 ms so the
+ * thresholds can be tuned on a board. All state is static and O(1).
  */
-#define ACTIVITY_LEVEL      400         /* mean |sample| (~-38 dBFS at 24 dB gain); voice log shows it */
-#define ACTIVITY_PERIOD_US  250000
+#define ACTIVITY_MIN        8           /* mean |sample|: digital-silence guard. Board: quiet room 2-3, speech 10-45 */
+#define ACTIVITY_HITS       3           /* above-threshold blocks needed inside the window */
+#define ACTIVITY_WINDOW     10          /* window length in 10 ms blocks, i.e. ~100 ms */
+#define ACTIVITY_PERIOD_US  250000      /* event (and log) period while speech lasts */
+#define FLOOR_RISE_BLOCKS   200         /* 200 * 10 ms ~ 2 s: learn the room, but not inside speech */
+#define FLOOR_FALL_BLOCKS   20          /* 20 * 10 ms ~ 0.2 s: drop once the room goes quiet */
+#define FLOOR_SHIFT         8           /* the floor is kept in Q8, i.e. in 1/256 level units */
 
 static void activity(const int16_t *pcm)
 {
-    static int64_t last_us;
+    static uint32_t floor_q8 = (uint32_t)ACTIVITY_MIN << FLOOR_SHIFT; /* noise floor, Q8 of level */
+    static uint16_t hits_mask;          /* bit n: block n ago was above the threshold */
+    static int hits;                    /* set bits in hits_mask */
+    static int64_t event_us;
+    static int64_t log_us;
     uint32_t sum = 0;
     for (int i = 0; i < BLOCK_SAMPLES; i++) {
         sum += (uint32_t)(pcm[i] < 0 ? -pcm[i] : pcm[i]);
     }
     const uint32_t level = sum / BLOCK_SAMPLES;
+
+    /* 2.5x the floor; Q8 means floor * 5 / 512 is exactly 2.5 / 256. */
+    uint32_t thr = floor_q8 * 5u / 512u;
+    if (thr < ACTIVITY_MIN) {
+        thr = ACTIVITY_MIN;
+    }
+
+    /* Slide the ~100 ms window: bit ACTIVITY_WINDOW is the block that just fell out of it. */
+    const unsigned above = level > thr;
+    hits_mask = (uint16_t)((hits_mask << 1) | above);
+    hits += (int)above - (int)((hits_mask >> ACTIVITY_WINDOW) & 1u);
+    const bool speech = hits >= ACTIVITY_HITS;
+
+    /* Follow the room: rise slowly, but never while speaking; fall fast either way. */
+    const uint32_t target = level << FLOOR_SHIFT;
+    if (target > floor_q8) {
+        if (!speech) {
+            floor_q8 += (target - floor_q8) / FLOOR_RISE_BLOCKS;
+        }
+    } else {
+        floor_q8 -= (floor_q8 - target) / FLOOR_FALL_BLOCKS;
+    }
+
     const int64_t now = esp_timer_get_time();
-    if (level < ACTIVITY_LEVEL || now - last_us < ACTIVITY_PERIOD_US) {
+    if (s_log && now - log_us >= ACTIVITY_PERIOD_US) {
+        log_us = now;
+        ESP_LOGI(TAG, "voice level=%lu floor=%lu speech=%d", (unsigned long)level,
+                 (unsigned long)(floor_q8 >> FLOOR_SHIFT), speech ? 1 : 0);
+    }
+    if (!speech || now - event_us < ACTIVITY_PERIOD_US) {
         return;
     }
-    last_us = now;
-    if (s_log) {
-        ESP_LOGI(TAG, "voice activity level=%lu", (unsigned long)level);
-    }
+    event_us = now;
     os_publish(&(os_event_t){ .id = OS_EVT_VOICE_ACTIVITY, .value = (int32_t)(level > 255 * 64 ? 255 : level / 64) });
 }
 
@@ -549,7 +589,8 @@ void voice_set_cutoff(int c255)
     s_cutoff = c255;
 }
 
-/* Print every inference probability ("voice p=NNN avg=NNN"). */
+/* Print every inference probability ("voice p=NNN avg=NNN") and, every 250 ms,
+ * "voice level=L floor=F speech=S" for tuning the activity thresholds. */
 void voice_set_log(bool on)
 {
     s_log = on;

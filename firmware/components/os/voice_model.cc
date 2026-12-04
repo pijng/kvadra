@@ -1,11 +1,11 @@
-/* Wake word inference: the streaming kvadra-v1 model (kvadra.tflite, embedded in flash) on
+/* Wake word inference: the streaming model selected in wake_model.h (embedded in flash) on
  * TensorFlow Lite Micro. One feature frame per 10 ms; the model input holds three frames
  * [1, 3, 40], so every third push invokes and yields the uint8 probability 0..255.
  *
- * Everything the interpreter writes lives in PSRAM: the 30 000 B tensor arena and the 1 024 B
- * resource-variable arena (the six streaming buffers themselves are allocated from the main
- * arena). The weights stay in flash: the model is accessed through the embedded read-only
- * array, so it costs no RAM. See docs/research/wakeword-runtime.md, sections 1 and 3. */
+ * Everything the interpreter writes lives in PSRAM: the tensor arena (size from wake_model.h)
+ * and the 1 024 B resource-variable arena (the six streaming buffers themselves are allocated
+ * from the main arena). The weights stay in flash: the model is accessed through the embedded
+ * read-only array, so it costs no RAM. See docs/research/wakeword.md, «Что стоит на плате». */
 
 #include <cstddef>
 #include <cstdint>
@@ -23,21 +23,21 @@
 
 extern "C" {
 #include "os_internal.h"
+#include "wake_model.h"
 
-/* kvadra.tflite from components/os/CMakeLists.txt EMBED_FILES (target_add_binary_data). */
-extern const uint8_t kvadra_tflite_start[] asm("_binary_kvadra_tflite_start");
-extern const uint8_t kvadra_tflite_end[] asm("_binary_kvadra_tflite_end");
+/* The selected .tflite from components/os/CMakeLists.txt EMBED_FILES (target_add_binary_data). */
+extern const uint8_t wake_model_start[] WAKE_MODEL_START_SYMBOL;
+extern const uint8_t wake_model_end[] WAKE_MODEL_END_SYMBOL;
 }
 
 namespace {
 
 constexpr const char *TAG = "voice_model";
 
-/* From the model manifest (wakeword/models/kvadra-v1/kvadra.json): 30 000 B, conservative. The
- * actual use is logged once at init; the arena is not shrunk until it has been measured on the
- * board. 1 024 B is enough for the resource-variable bookkeeping (8 slots, ESPHome uses the same
- * size); the variable buffers live in the main arena. */
-constexpr size_t kArenaSize = 30000;
+/* From the model manifest (wake_model.h): the arena size is conservative. The actual use is
+ * logged once at init; the arena is not shrunk until it has been measured on the board. 1 024 B
+ * is enough for the resource-variable bookkeeping (8 slots, ESPHome uses the same size); the
+ * variable buffers live in the main arena. */
 constexpr size_t kVarArenaSize = 1024;
 constexpr int kVarCount = 8;
 
@@ -45,7 +45,8 @@ constexpr int kFramesPerInvoke = 3;
 constexpr int kChannels = 40;
 constexpr size_t kFrameBytes = static_cast<size_t>(kChannels);
 
-/* 13 distinct builtin operators, 55 nodes in total (docs/research/wakeword-runtime.md 1.3). */
+/* 13 distinct builtin operators, 55 nodes in total (docs/research/wakeword.md,
+ * «Как заменить модель»). */
 constexpr int kOpCount = 13;
 
 alignas(16) uint8_t s_interp_storage[sizeof(tflite::MicroInterpreter)];
@@ -111,7 +112,7 @@ TfLiteStatus build_interpreter(void)
     }
 
     s_interp = new (s_interp_storage)
-        tflite::MicroInterpreter(s_model, s_resolver, s_arena, kArenaSize, vars);
+        tflite::MicroInterpreter(s_model, s_resolver, s_arena, WAKE_MODEL_ARENA_SIZE, vars);
 
     TfLiteStatus status = s_interp->AllocateTensors();
     if (status == kTfLiteOk) {
@@ -141,7 +142,7 @@ extern "C" esp_err_t voice_model_init(void)
         return ESP_ERR_NOT_SUPPORTED;
     }
 
-    s_model = tflite::GetModel(kvadra_tflite_start);
+    s_model = tflite::GetModel(wake_model_start);
     if (s_model == nullptr || s_model->version() != TFLITE_SCHEMA_VERSION) {
         ESP_LOGE(TAG, "unsupported model (schema %u, expected %u)",
                  s_model == nullptr ? 0u : static_cast<unsigned>(s_model->version()),
@@ -149,9 +150,9 @@ extern "C" esp_err_t voice_model_init(void)
         return ESP_ERR_INVALID_VERSION;
     }
 
-    /* PSRAM only: 30 KB of internal RAM would not fit next to Wi-Fi + BLE. */
+    /* PSRAM only: tens of KB of internal RAM would not fit next to Wi-Fi + BLE. */
     s_arena = static_cast<uint8_t *>(
-        heap_caps_aligned_alloc(16, kArenaSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        heap_caps_aligned_alloc(16, WAKE_MODEL_ARENA_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     s_var_arena = static_cast<uint8_t *>(
         heap_caps_aligned_alloc(16, kVarArenaSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (s_arena == nullptr || s_var_arena == nullptr) {
@@ -175,10 +176,11 @@ extern "C" esp_err_t voice_model_init(void)
     s_slot = 0;
     s_invoke_error_logged = false;
     s_ready = true;
-    ESP_LOGI(TAG, "model %u B, arena used %u of %u B",
-             static_cast<unsigned>(kvadra_tflite_end - kvadra_tflite_start),
+    ESP_LOGI(TAG, "wake word %s: model %u B, arena used %u of %u B, cutoff %d",
+             WAKE_MODEL_WORD,
+             static_cast<unsigned>(wake_model_end - wake_model_start),
              static_cast<unsigned>(s_interp->arena_used_bytes()),
-             static_cast<unsigned>(kArenaSize));
+             static_cast<unsigned>(WAKE_MODEL_ARENA_SIZE), WAKE_MODEL_CUTOFF);
     return ESP_OK;
 }
 

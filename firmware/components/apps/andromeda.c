@@ -1,5 +1,5 @@
 /*
- * Kvadra: the voice assistant screen the system opens when its wake word is heard.
+ * Andromeda: the voice assistant screen the system opens when its wake word is heard.
  *
  * A friendly face on black: two capsule eyes that blink and drift a little, a smile line and a
  * caption. Only opaque rectangles, so a frame costs no blending and only the eye rows redraw
@@ -142,7 +142,7 @@ static bool tick_step(void)
         switch (s.mode) {
         case MODE_APPEAR:
             if (!s.fg_seen) {
-                if (os_app_foreground() == &app_kvadra) {
+                if (os_app_foreground() == &app_andromeda) {
                     s.fg_seen = true;
                 } else if (++s.wait < CHAIN_MAX_WAIT) {
                     return true;            /* the shell is still flying the app in */
@@ -174,7 +174,7 @@ static bool tick_step(void)
             if (!s.want_perk) {
                 return false;
             }
-            if (os_app_foreground() != &app_kvadra) {
+            if (os_app_foreground() != &app_andromeda) {
                 if (++s.wait < CHAIN_MAX_WAIT) {
                     return true;            /* the wake-word launch is on its way */
                 }
@@ -282,7 +282,7 @@ static void event(const os_event_t *e)
         return;
     }
     if (e->id == OS_EVT_WAKE_WORD) {
-        if (strcmp(e->key, "kvadra") || !s.clock) {
+        if (!s.clock) {
             return;
         }
         s.quiet_s = 0;
@@ -293,14 +293,14 @@ static void event(const os_event_t *e)
     if (e->id != OS_EVT_TIME_TICK) {
         return;
     }
-    if (os_app_foreground() != &app_kvadra) {
+    if (os_app_foreground() != &app_andromeda) {
         s.quiet_s = 0;
         return;                             /* paused in the background */
     }
     /* Nobody speaks: leave, and be gone from the switcher too */
     if (++s.quiet_s >= QUIET_CLOSE_S) {
         s.quiet_s = 0;
-        os_app_quit("kvadra");
+        os_app_quit("andromeda");
         return;
     }
 
@@ -317,9 +317,9 @@ static void event(const os_event_t *e)
     }
 }
 
-const os_app_t app_kvadra = {
-    .id = "kvadra",
-    .name = "Квадра",
+const os_app_t app_andromeda = {
+    .id = "andromeda",
+    .name = "Андромеда",
     .color = OS_COLOR_ACCENT,
     .icon = OS_ICON_MIC,
     .create = create,

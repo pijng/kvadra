@@ -5,6 +5,7 @@
     tools/console.py rowns 33467
 """
 import glob
+import os
 import sys
 import time
 
@@ -13,7 +14,7 @@ import serial
 port = sorted(glob.glob("/dev/cu.usbmodem*"))[0]
 with serial.Serial(port, 115200, timeout=0.2) as s:
     s.write((" ".join(sys.argv[1:]) + "\n").encode())
-    deadline, out = time.time() + 2, b""
+    deadline, out = time.time() + float(os.environ.get("CONSOLE_WAIT", "2")), b""
     while time.time() < deadline and b"\nok " not in out and b"\nerr " not in out:
         out += s.read(256)
     # The answer: lines printed by the command up to "ok ..." / "err ...", without the log and STATS

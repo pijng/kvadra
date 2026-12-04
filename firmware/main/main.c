@@ -32,7 +32,7 @@ void app_main(void)
     printf("BOOT ok panel_id=%02x%02x%02x touch=%s\n", id[0], id[1], id[2], touch_ok ? "ok" : "missing");
     fflush(stdout);
 
-    static const os_app_t *const apps[] = { &app_launcher, &app_settings, &app_kvadra };
+    static const os_app_t *const apps[] = { &app_launcher, &app_settings, &app_andromeda };
     const os_config_t os = {
         .apps = apps,
         .napps = sizeof(apps) / sizeof(apps[0]),

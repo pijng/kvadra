@@ -195,5 +195,6 @@ USB-Serial/JTAG и UART0, по строке на команду; ответ за
 | `shot` | снимок экрана; `tools/shot.py out.png` сохраняет PNG (~1 с) |
 | `wifi [status\|scan\|list\|join <ssid> [пароль]\|forget <ssid>]` | сервис Wi‑Fi |
 | `bt [scan\|list]` | адрес, поиск BLE-устройств |
+| `net get <url>`, `net ws <url> <текст>` | HTTPS-запрос / WebSocket-эхо через `os_net_*`; печатает статус, время и сколько памяти взял запрос (для долгих: `CONSOLE_WAIT=30 tools/console.py …`) |
 
 Проверка UI на плате без рук: `tap`/`swipe` по координатам экрана + `tools/shot.py`.

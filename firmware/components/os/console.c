@@ -28,6 +28,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "os_internal.h"
+#include "wake_model.h"
 
 static const char *TAG = "os.console";
 
@@ -184,11 +185,93 @@ static void run(char *line)
         printf("ok voice\n");
         return;
     } else if (!strcmp(line, "voice") && arg && !strcmp(arg, "wake")) {
-        /* As if «Квадра» was heard (also in the emulator): the assistant opens */
+        /* As if the configured wake word was heard (also in the emulator): the assistant opens */
         os_event_t ev = { .id = OS_EVT_WAKE_WORD, .value = 255 };
-        strncpy(ev.key, "kvadra", sizeof(ev.key) - 1);
+        strncpy(ev.key, WAKE_MODEL_KEY, sizeof(ev.key) - 1);
         os_publish(&ev);
         printf("ok voice\n");
+        return;
+    } else if (!strcmp(line, "net") && arg) {
+        /* net get <url> | net ws <url> <text> */
+        char *sub = arg;
+        char *rest = strchr(sub, ' ');
+        if (rest) {
+            *rest++ = 0;
+        }
+        if (!strcmp(sub, "get") && rest) {
+            const size_t in_before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            const size_t ps_before = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+            const int id = os_net_request("GET", rest, NULL, NULL, 0);
+            if (id < 0) {
+                printf("err net get %d\n", id);
+                return;
+            }
+            os_net_result_t res = { 0 };
+            size_t in_low = in_before, ps_low = ps_before;
+            for (int i = 0; i < 650 && !os_net_result(id, &res); i++) {   /* 65 s cap */
+                const size_t in = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+                const size_t ps = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+                in_low = in < in_low ? in : in_low;
+                ps_low = ps < ps_low ? ps : ps_low;
+                vTaskDelay(pdMS_TO_TICKS(100));
+            }
+            if (res.status == 0) {
+                printf("err net get timeout\n");
+                os_net_free(id);
+                return;
+            }
+            printf("status %d len %u truncated %d elapsed %u ms heap internal %+d psram %+d\n", res.status,
+                   (unsigned)res.len, res.truncated, (unsigned)res.elapsed_ms,
+                   -(int)(in_before - in_low), -(int)(ps_before - ps_low));
+            char head[201];
+            const size_t n = res.len < 200 ? res.len : 200;
+            const char *b = res.body;
+            for (size_t i = 0; i < n; i++) {
+                head[i] = (b[i] >= 32 && b[i] < 127) || b[i] == '\n' || b[i] == '\t' ? b[i] : '.';
+            }
+            head[n] = 0;
+            printf("%s\n", head);
+            os_net_free(id);
+            printf("ok net\n");
+            return;
+        }
+        if (!strcmp(sub, "ws") && rest) {
+            char *url = rest;
+            char *text = strchr(url, ' ');
+            if (text) {
+                *text++ = 0;
+            }
+            const int id = os_net_ws_open(url, NULL);
+            if (id < 0) {
+                printf("err net ws %d\n", id);
+                return;
+            }
+            for (int i = 0; i < 100 && os_net_ws_state(id) < OS_NET_WS_OPEN; i++) {
+                vTaskDelay(pdMS_TO_TICKS(100));
+            }
+            if (os_net_ws_state(id) != OS_NET_WS_OPEN) {
+                printf("err net ws state %d\n", (int)os_net_ws_state(id));
+                os_net_free(id);
+                return;
+            }
+            if (text) {
+                os_net_ws_send(id, text, strlen(text), false);
+            }
+            for (int i = 0; i < 50; i++) {
+                char buf[512];
+                bool binary = false;
+                const int n = os_net_ws_recv(id, buf, sizeof(buf), &binary);
+                if (n > 0) {
+                    printf("ws %s %d '%.*s'\n", binary ? "bin" : "txt", n, n, buf);
+                }
+                vTaskDelay(pdMS_TO_TICKS(100));
+            }
+            os_net_ws_close(id);
+            os_net_free(id);
+            printf("ok net\n");
+            return;
+        }
+        printf("err usage: net get <url> | net ws <url> <text>\n");
         return;
     } else if (!strcmp(line, "mem")) {
         static const struct { const char *name; uint32_t caps; } kinds[] = {
@@ -294,7 +377,7 @@ void console_start(void)
     const bool uart_ok = uart_is_driver_installed(UART_NUM_0) ||
                          uart_driver_install(UART_NUM_0, 256, 0, 0, NULL, 0) == ESP_OK;
     if (!(usb_ok && uart_ok) ||
-        xTaskCreatePinnedToCoreWithCaps(console_task, "console", 3072, NULL, 1, NULL, 0,
+        xTaskCreatePinnedToCoreWithCaps(console_task, "console", 6144, NULL, 1, NULL, 0,
                                         MALLOC_CAP_SPIRAM) != pdPASS) {
         ESP_LOGW(TAG, "no service console");
     }
