@@ -40,6 +40,9 @@ bool cst9220_get_latest(cst9220_sample_t *out);
  */
 size_t cst9220_get_history(cst9220_sample_t *out, size_t max);
 
+/* Feed a synthetic sample (service console: remote taps and swipes), stamped now */
+void cst9220_inject(int x, int y, bool down);
+
 /* Number of valid reports read since init. */
 uint32_t cst9220_report_count(void);
 

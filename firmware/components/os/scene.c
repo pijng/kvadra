@@ -333,6 +333,7 @@ static void free_subtree(os_node_t *n)
         pager_forget(n);
         slider_forget(n);
         scroll_forget(n);
+        chart_forget(n);
     }
     anim_forget(n);
     for (os_node_t *c = n->first; c;) {

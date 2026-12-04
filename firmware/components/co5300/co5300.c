@@ -249,6 +249,11 @@ uint16_t *co5300_band_acquire(void)
     return buf;
 }
 
+void co5300_band_release(uint16_t *buf)
+{
+    xQueueSend(s.free_bufs, &buf, 0);
+}
+
 void co5300_band_submit(uint16_t *buf, int x, int y, int w, int h)
 {
     assert(d.inited);

@@ -11,11 +11,14 @@ not proof for UI work — capture frames and look at them.
 ## Build
 
 ```bash
-tools/build_firmware.sh 2>&1 | grep -E 'error|warning:|binary size'   # -> firmware/build/flash_image.bin (16 MB)
+tools/build_firmware.sh 2>&1 | grep -E 'error|warning:|Wrote|binary size'   # -> firmware/build/flash_image.bin (16 MB)
 emulator/build.sh                                                      # after changes in emulator/src or patches
 ```
 
-- Warnings are errors (`-Wextra -Werror`). An empty grep = clean build.
+- Success = the final `Wrote .../firmware/build/flash_image.bin (16777216 bytes)` line. If that
+  line is missing the build FAILED, even if later steps ran — do not flash or test that image.
+- Warnings are errors (`-Wextra -Werror`). An empty grep (besides `Wrote`) = clean build.
+- After changing `firmware/sdkconfig.defaults`: `rm firmware/sdkconfig`, then build.
 - `fatal: No names found` during the build is harmless.
 - PATH quirk: build scripts use `emulator/.venv` (a broken depot_tools ninja is on PATH).
 
@@ -31,6 +34,8 @@ python3 tools/emu_smoke.py --out /tmp/smoke 2>&1 | grep -E 'FAIL|PASS|torn|drag|
   `torn=0`, gestures and app flows via `STATS` fields, pixel colours of key widgets.
 - When UI layout changes, update coordinates in `tools/emu_smoke.py` — read the screenshot to
   get them; never guess. Prefer expectations that are robust to ±1 touch sample.
+- Home screen: Settings icon (128, 132), Counter WASM icon (352, 132). «Система» lives inside
+  Settings: swipe 240 400→240 200, then tap 240 334.
 
 ## Look at the screen
 
@@ -76,6 +81,28 @@ Parse with `emu_smoke.stats_fields(line)`; match whole lines with `emu_smoke.STA
 - `--icount-fast`: idle skipped, guest clock races ahead (clocks/uptime "fly") — tests only.
 - `--headless`, `--scale K` (1 = true panel size), `--control PATH`, `--serial FILE`, `-- QEMU args`.
 - QMP `screendump` corrupts images whose width × 3 is not a multiple of 4 — use `shot`.
+
+## On the real board (no hands needed)
+
+The board's service console drives and photographs the real UI (`docs/BRINGUP.md` «Сервисная консоль»).
+Flash only the app (~25 s incl. boot, keeps NVS and /storage):
+
+```bash
+source ~/esp/esp-idf/export.sh
+cd firmware/build && python -m esptool --chip esp32s3 --port /dev/cu.usbmodem* -b 921600 \
+    write_flash 0x30000 amoled216.bin
+```
+
+Then `emulator/.venv/bin/python tools/console.py tap X Y` / `swipe X0 Y0 X1 Y1 MS` and
+`emulator/.venv/bin/python tools/shot.py /tmp/x.png` (read the PNG). Also `mem` (heap: internal /
+DMA / PSRAM free, largest, min, total) and `wifi …` / `bt …` for the radio. Full details and the
+STATS/reset recipe: skill `board-verify`.
+
+The emulator has **no radio**: `radio_present()` (all-zero factory MAC) makes the services log
+`unavailable: no radio (emulator)`, and Settings shows «Wi-Fi недоступен на этом устройстве».
+Wi-Fi/BLE UI and behaviour must be verified on the board. «Система» is reached as above; the
+same taps work on the board. Everything else (radios, real panel timing, brightness, AOD) is in
+`board-verify`.
 
 ## Interpreting results
 

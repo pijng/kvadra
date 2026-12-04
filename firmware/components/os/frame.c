@@ -32,7 +32,6 @@ static const char *TAG = "os.frame";
 #define UI_STACK            8192
 /* The UI task also runs WASM apps (interpreter frames on top of the app callbacks) */
 #define UI_MAIN_STACK       16384
-#define SNAP_BAND           16
 
 /* Frame pacing by the panel scan (see wait_scan_window) */
 #define SCAN_START          300
@@ -187,7 +186,6 @@ static void render_band(uint16_t *buf, int y0, int rows)
 
 /* ---- snapshots (app transitions and switcher cards) ---- */
 
-static uint16_t *s_snap_band;
 
 /* Average of four panel-order RGB565 pixels */
 static inline uint16_t avg4(uint16_t a, uint16_t b, uint16_t c, uint16_t d)
@@ -201,22 +199,27 @@ static inline uint16_t avg4(uint16_t a, uint16_t b, uint16_t c, uint16_t d)
 
 void frame_snapshot(uint16_t *full, uint16_t *half)
 {
-    for (int y0 = 0; y0 < H; y0 += SNAP_BAND) {
-        render_band(s_snap_band, y0, SNAP_BAND);
+    /* Scratch: a band buffer. Snapshots run on the UI task between frames, when every transfer
+     * has drained (the frame loop ends with co5300_wait_idle), so one is free right away. */
+    const int band = co5300_band_rows();
+    uint16_t *const scratch = co5300_band_acquire();
+    for (int y0 = 0; y0 < H; y0 += band) {
+        render_band(scratch, y0, band);
         if (full) {
-            memcpy(full + (size_t)y0 * W, s_snap_band, (size_t)W * SNAP_BAND * 2);
+            memcpy(full + (size_t)y0 * W, scratch, (size_t)W * band * 2);
         }
         if (!half) {
             continue;
         }
-        for (int r = 0; r < SNAP_BAND; r += 2) {
-            const uint16_t *r0 = s_snap_band + (size_t)r * W, *r1 = r0 + W;
+        for (int r = 0; r < band; r += 2) {
+            const uint16_t *r0 = scratch + (size_t)r * W, *r1 = r0 + W;
             uint16_t *out = half + (size_t)((y0 + r) / 2) * (W / 2);
             for (int x = 0; x < W; x += 2) {
                 out[x / 2] = avg4(r0[x], r0[x + 1], r1[x], r1[x + 1]);
             }
         }
     }
+    co5300_band_release(scratch);
 }
 
 float frame_fps(void)
@@ -230,6 +233,31 @@ uint32_t frame_drawn(void)
 }
 
 /* ---- frame loop ---- */
+
+static volatile bool s_quiet;
+
+void frame_quiet(bool quiet)
+{
+    s_quiet = quiet;
+}
+
+/* Screenshot for the service console: another task asks, the UI task renders between frames */
+static uint16_t *volatile s_capture;
+static SemaphoreHandle_t s_capture_done;
+
+bool frame_capture(uint16_t *out, int timeout_ms)
+{
+    if (!s_capture_done) {
+        return false;
+    }
+    xSemaphoreTake(s_capture_done, 0);
+    s_capture = out;
+    if (xSemaphoreTake(s_capture_done, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+        s_capture = NULL;
+        return false;
+    }
+    return true;
+}
 
 static void ui_task(void *arg)
 {
@@ -257,6 +285,11 @@ static void ui_task(void *arg)
             os_publish(&tick);
         }
         shell_frame(dt);
+        if (s_capture) {
+            frame_snapshot(s_capture, NULL);
+            s_capture = NULL;
+            xSemaphoreGive(s_capture_done);
+        }
 
         damage_t dmg = { 0, 0 };
         scene_prepare(&dmg);
@@ -316,15 +349,17 @@ static void ui_task(void *arg)
             cst9220_get_latest(&cur);
             char shell[320];
             shell_stats(shell, sizeof(shell));
-            /* One line per second, parsed by tools/emu_smoke.py */
-            printf("STATS fps=%.2f frame_ms=%.2f scanline=%u touches=%lu down=%d x=%d y=%d"
-                   " acquire_ms=%.2f render_ms=%.2f submit_ms=%.2f drain_ms=%.2f max_frame_ms=%.2f"
-                   " drawn=%lu rows=%.0f missed=%lu late=%lu %s\n",
-                   (double)s_fps, win_busy_us / 1000.0 / n, scanline, (unsigned long)cst9220_report_count(),
-                   cur.down ? 1 : 0, cur.x, cur.y, win_acquire_us / 1000.0 / n, win_render_us / 1000.0 / n,
-                   win_submit_us / 1000.0 / n, win_drain_us / 1000.0 / n, win_max_us / 1000.0,
-                   (unsigned long)win_drawn, win_rows / n, (unsigned long)win_missed,
-                   (unsigned long)win_late, shell);
+            /* One line per second, parsed by tools/emu_smoke.py; not while the console streams */
+            if (!s_quiet) {
+                printf("STATS fps=%.2f frame_ms=%.2f scanline=%u touches=%lu down=%d x=%d y=%d"
+                       " acquire_ms=%.2f render_ms=%.2f submit_ms=%.2f drain_ms=%.2f max_frame_ms=%.2f"
+                       " drawn=%lu rows=%.0f missed=%lu late=%lu %s\n",
+                       (double)s_fps, win_busy_us / 1000.0 / n, scanline, (unsigned long)cst9220_report_count(),
+                       cur.down ? 1 : 0, cur.x, cur.y, win_acquire_us / 1000.0 / n, win_render_us / 1000.0 / n,
+                       win_submit_us / 1000.0 / n, win_drain_us / 1000.0 / n, win_max_us / 1000.0,
+                       (unsigned long)win_drawn, win_rows / n, (unsigned long)win_missed,
+                       (unsigned long)win_late, shell);
+            }
             fflush(stdout);
             win_start = t1;
             win_ticks = win_drawn = win_missed = win_late = 0;
@@ -342,9 +377,9 @@ static void *ui_thread(void *arg)
 
 esp_err_t frame_start(void)
 {
-    s_snap_band = heap_caps_malloc((size_t)W * SNAP_BAND * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    s_capture_done = xSemaphoreCreateBinary();
     s_helper_done = xSemaphoreCreateBinary();
-    ESP_RETURN_ON_FALSE(s_snap_band && s_helper_done, ESP_ERR_NO_MEM, TAG, "frame buffers");
+    ESP_RETURN_ON_FALSE(s_helper_done, ESP_ERR_NO_MEM, TAG, "frame buffers");
     ESP_RETURN_ON_FALSE(xTaskCreatePinnedToCore(helper_task, "ui2", UI_STACK, NULL, UI_PRIO, &s_helper,
                                                 HELPER_CORE) == pdPASS,
                         ESP_ERR_NO_MEM, TAG, "ui helper task");

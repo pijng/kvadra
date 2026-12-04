@@ -2,7 +2,10 @@
  * AXP2101 PMU: battery (fuel gauge and charger state, every few seconds), the PWR key (its IRQ
  * line is not wired: the IRQ status is polled every 50 ms) and power off.
  */
+#include <stdio.h>
+
 #include "board.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -82,7 +85,7 @@ void power_start(void)
         .scl_speed_hz = BOARD_I2C_HZ,
     };
     if (!board_i2c_bus() || i2c_master_bus_add_device(board_i2c_bus(), &cfg, &s_dev) != ESP_OK ||
-        xTaskCreatePinnedToCore(power_task, "power", 3072, NULL, 2, NULL, 0) != pdPASS) {
+        xTaskCreatePinnedToCoreWithCaps(power_task, "power", 3072, NULL, 2, NULL, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
         ESP_LOGW(TAG, "no battery monitor");
     }
 }
@@ -104,5 +107,20 @@ void power_off(void)
     uint8_t v;
     if (s_dev && reg_read(REG_COMMON_CFG, &v)) {
         reg_write(REG_COMMON_CFG, v | 1);
+    }
+}
+
+void power_dump(void)
+{
+    /* Charger state for bring-up: status, charge current/voltage settings, gauge, battery mV */
+    static const uint8_t regs[] = { 0x00, 0x01, 0x18, 0x61, 0x62, 0x63, 0x64, 0x65, 0xA2, 0xA4 };
+    for (size_t i = 0; i < sizeof(regs); i++) {
+        uint8_t v = 0;
+        const bool ok = s_dev && reg_read(regs[i], &v);
+        printf("pmu %02x = %02x%s\n", regs[i], v, ok ? "" : " (read failed)");
+    }
+    uint8_t h = 0, l = 0;
+    if (s_dev && reg_read(0x34, &h) && reg_read(0x35, &l)) {
+        printf("pmu vbat = %d mV\n", ((h & 0x3F) << 8) | l);
     }
 }

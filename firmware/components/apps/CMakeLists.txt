@@ -1,4 +1,4 @@
-idf_component_register(SRCS "launcher.c" "settings.c" "system.c"
+idf_component_register(SRCS "launcher.c" "settings.c"
                        INCLUDE_DIRS "include"
                        REQUIRES os
                        PRIV_REQUIRES esp_timer)

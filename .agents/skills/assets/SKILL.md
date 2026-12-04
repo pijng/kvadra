@@ -1,6 +1,6 @@
 ---
 name: assets
-description: Add or change AMOLED-2.16 fonts, glyphs and icons — the gen_assets.py pipeline (Golos Text, 4-bit masks), adding characters or sizes, drawing new monochrome icons. Use when text shows '?' boxes, a new icon or font size is needed, or the font looks wrong.
+description: Add or change AMOLED-2.16 fonts, glyphs and icons — the gen_assets.py pipeline (Golos Text, 4-bit masks), adding characters or sizes, adding Phosphor icons by codepoint. Use when text shows '?' boxes, a new icon or font size is needed, or the font looks wrong.
 ---
 
 # Fonts and icons
@@ -29,13 +29,44 @@ tools/build_firmware.sh
 
 ## Icons
 
-- **Phosphor** (MIT) fonts in `firmware/assets/icons/` (Regular, Bold, Fill + `LICENSE`);
-  `codepoints.json` maps names to code points (extracted from the package CSS; to add a name,
-  take it from `@phosphor-icons/web` `src/<weight>/style.css`).
+- **Phosphor** (MIT) fonts in `firmware/assets/icons/` (Regular, Bold, Fill + `LICENSE`).
+  `codepoints.json` maps name → code point per weight (`bold`/`fill`/`regular`, decimal values).
 - `ICONS` table: enum, box size, draw function — `phosphor(name, weight, scale)` centres the
   glyph in the box; a few shapes are drawn by hand (`icon_battery`). Rendered at 4x, LANCZOS down
   to a 4-bit mask, tinted at draw time (`os_node_icon(..., color)`); `os_icon_size()` at runtime.
 - Weights: Bold for line glyphs (Wi‑Fi arcs, Bluetooth, chevrons), Fill for solid ones
   (microphone, sun, speaker, app glyphs). Regular is too thin at these sizes.
 - One enum per size: status bar 24–26, Control Center 34–36, rows 24–30, app glyphs 64.
-- Check new icons in a contact sheet before building (render `ICONS` with PIL), then in the UI.
+
+### Add a Phosphor glyph (codepoint recipe)
+
+1. Fetch the package CSS for the weight you will draw with and read the content code point:
+
+```bash
+curl -s https://unpkg.com/@phosphor-icons/web@2.1.1/src/bold/style.css \
+  | grep -A1 '^\.ph-bold\.ph-cloud:before'
+# .ph-bold.ph-cloud:before { content: "\e1aa"; }
+```
+
+2. Convert to decimal and add the name under that weight in
+   `firmware/assets/icons/codepoints.json` (same names appear in all weight maps; add each weight
+   you use):
+
+```bash
+python3 -c 'print(int("e1aa", 16))'      # 57770
+```
+
+   The selector is `.ph-bold.ph-<name>` for Bold, `.ph-fill.ph-<name>` for Fill and
+   `.ph.ph-<name>` for Regular.
+
+3. Add an `ICONS` entry in `tools/gen_assets.py`, naming the box size and weight:
+
+```python
+("OS_ICON_CLOUD", 26, 26, phosphor("cloud", "bold")),
+```
+
+4. Regenerate `emulator/.venv/bin/python tools/gen_assets.py`, rebuild, and check the icon in a
+   contact sheet / screenshot before claiming it looks right.
+
+The bundled codepoint table was checked against the TTFs with this recipe; a missing name fails
+`gen_assets.py` with `KeyError` — fetch it rather than inventing a code point.

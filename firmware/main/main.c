@@ -17,8 +17,9 @@ void app_main(void)
     const esp_err_t board_err = board_init();
 
     co5300_config_t lcd = CO5300_CONFIG_DEFAULT();
-    /* 32-row bands: 30 KB, under the 32 KB DMA transaction limit */
-    lcd.band_rows = 32;
+    /* 24-row bands: 3 x 22.5 KB of internal DMA RAM (32 rows cost 23 KB more, which Wi-Fi and the
+     * Bluetooth controller need); 20 transactions per full frame instead of 15 */
+    lcd.band_rows = 24;
     ESP_ERROR_CHECK(co5300_init(&lcd));
     uint8_t id[3] = { 0 };
     if (co5300_read_id(id) != ESP_OK) {
@@ -31,7 +32,7 @@ void app_main(void)
     printf("BOOT ok panel_id=%02x%02x%02x touch=%s\n", id[0], id[1], id[2], touch_ok ? "ok" : "missing");
     fflush(stdout);
 
-    static const os_app_t *const apps[] = { &app_launcher, &app_settings, &app_system };
+    static const os_app_t *const apps[] = { &app_launcher, &app_settings };
     const os_config_t os = {
         .apps = apps,
         .napps = sizeof(apps) / sizeof(apps[0]),

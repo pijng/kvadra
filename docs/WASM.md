@@ -40,6 +40,10 @@ apps/<id>/*.c
 - Доступна libc (`snprintf`, `memcpy`, `malloc` — внутри памяти приложения).
 - Системный API — функции `os.h` из таблицы `s_natives` в `firmware/components/wasm/wasm_apps.c`.
   Сборка падает, если модуль импортирует что-то ещё (проверяется секция импорта).
+- Графики: `os_node_chart(...)` создаёт график, `os_chart_push(...)` добавляет значение.
+- Ввод текста: `os_text_input(title, initial, secret, done_label, cb, ctx)` — системный лист с
+  клавиатурой; строка в `cb` живёт только на время вызова. Wi‑Fi и Bluetooth приложениям пока не
+  доступны.
 
 Не доступны приложению: `os_app_list`, `os_app_foreground`, `os_app_set_icon_node`,
 `os_get_status`, `os_publish`, `os_start`. Добавлен `os_log(text)` — строка в системный лог.

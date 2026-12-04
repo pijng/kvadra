@@ -15,8 +15,15 @@
 #include <time.h>
 
 #include "co5300.h"
+#include "cst9220.h"
 #include "driver/uart.h"
 #include "driver/usb_serial_jtag.h"
+#include "esp_attr.h"
+#include "esp_heap_caps.h"
+#include "mbedtls/base64.h"
+#if CONFIG_HEAP_TASK_TRACKING
+#include "esp_heap_task_info.h"
+#endif
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -50,6 +57,150 @@ static void run(char *line)
         co5300_set_madctl((uint8_t)strtol(arg, NULL, 16));
         printf("ok madctl\n");
         return;
+    } else if (!strcmp(line, "shot")) {
+        /* Screenshot: "shot W H" then base64 lines "S:..." of RGB565 (panel byte order), tools/shot.py */
+        uint16_t *px = heap_caps_malloc((size_t)OS_SCREEN_W * OS_SCREEN_H * 2, MALLOC_CAP_SPIRAM);
+        if (px && frame_capture(px, 1000) && usb_serial_jtag_is_driver_installed()) {
+            /* Straight through the USB driver (blocking): stdout's VFS path drops bytes when the
+             * host lags. The answer goes to USB only. */
+            frame_quiet(true);
+            fflush(stdout);
+            char line[540];
+            int n = snprintf(line, sizeof(line), "\nshot %d %d\n", OS_SCREEN_W, OS_SCREEN_H);
+            usb_serial_jtag_write_bytes(line, (size_t)n, portMAX_DELAY);
+            const uint8_t *b = (const uint8_t *)px;
+            const size_t total = (size_t)OS_SCREEN_W * OS_SCREEN_H * 2, chunk = 384;
+            for (size_t off = 0; off < total; off += chunk) {
+                size_t len = 0;
+                line[0] = 'S';
+                line[1] = ':';
+                mbedtls_base64_encode((unsigned char *)line + 2, sizeof(line) - 3, &len, b + off,
+                                      total - off < chunk ? total - off : chunk);
+                line[2 + len] = '\n';
+                usb_serial_jtag_write_bytes(line, len + 3, portMAX_DELAY);
+            }
+            free(px);
+            usb_serial_jtag_write_bytes("ok shot\n", 8, portMAX_DELAY);
+            frame_quiet(false);
+            return;
+        }
+        free(px);
+    } else if (!strcmp(line, "wifi")) {
+        if (!arg || !strcmp(arg, "status")) {
+            os_wifi_status_t st;
+            os_wifi_get_status(&st);
+            printf("state %d ssid '%s' rssi %d ip %s mac %s\n", st.state, st.ssid, st.rssi, st.ip, st.mac);
+        } else if (!strcmp(arg, "scan")) {
+            os_wifi_scan();
+        } else if (!strcmp(arg, "list")) {
+            static EXT_RAM_BSS_ATTR os_wifi_ap_t aps[32];
+            const size_t n = os_wifi_scan_results(aps, 32);
+            for (size_t i = 0; i < n; i++) {
+                printf("%4d %s%s %s\n", aps[i].rssi, aps[i].secure ? "L" : "-", aps[i].saved ? "S" : "-", aps[i].ssid);
+            }
+        } else if (!strncmp(arg, "join ", 5)) {
+            /* wifi join <ssid> [password]: the SSID must not contain spaces here */
+            char *ssid = arg + 5, *pass = strchr(ssid, ' ');
+            if (pass) {
+                *pass++ = 0;
+            }
+            if (os_wifi_connect(ssid, pass) != ESP_OK) {
+                printf("err wifi join\n");
+                return;
+            }
+        } else if (!strncmp(arg, "forget ", 7)) {
+            os_wifi_forget(arg + 7);
+        } else {
+            printf("err usage: wifi [status|scan|list|join <ssid> [pass]|forget <ssid>]\n");
+            return;
+        }
+        printf("ok wifi\n");
+        return;
+    } else if (!strcmp(line, "bt")) {
+        if (arg && !strcmp(arg, "scan")) {
+            os_bt_scan(8);
+        } else if (arg && !strcmp(arg, "list")) {
+            static EXT_RAM_BSS_ATTR os_bt_device_t devs[48];
+            const size_t n = os_bt_scan_results(devs, 48);
+            for (size_t i = 0; i < n; i++) {
+                printf("%4d %02x:%02x:%02x:%02x:%02x:%02x %s\n", devs[i].rssi, devs[i].addr[5], devs[i].addr[4],
+                       devs[i].addr[3], devs[i].addr[2], devs[i].addr[1], devs[i].addr[0], devs[i].name);
+            }
+        } else {
+            char addr[18];
+            os_bt_get_address(addr);
+            printf("address '%s'\n", addr);
+        }
+        printf("ok bt\n");
+        return;
+    } else if ((!strcmp(line, "tap") || !strcmp(line, "swipe")) && arg) {
+        /* tap x y | swipe x0 y0 x1 y1 [ms]: synthetic touch, samples every 10 ms like the panel */
+        int v[5] = { 0, 0, 0, 0, 300 };
+        const int n = sscanf(arg, "%d %d %d %d %d", &v[0], &v[1], &v[2], &v[3], &v[4]);
+        if (n >= 2) {
+            if (n < 4) {
+                v[2] = v[0];
+                v[3] = v[1];
+                v[4] = 60;
+            }
+            const int steps = v[4] / 10 > 1 ? v[4] / 10 : 1;
+            for (int i = 0; i <= steps; i++) {
+                cst9220_inject(v[0] + (v[2] - v[0]) * i / steps, v[1] + (v[3] - v[1]) * i / steps, true);
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+            cst9220_inject(v[2], v[3], false);
+            printf("ok %s\n", line);
+            return;
+        }
+    } else if (!strcmp(line, "set") && arg) {
+        /* set <key> <value>: any system setting (wifi, bt, autolock, bright, ...), as the UI would */
+        char *val = strchr(arg, ' ');
+        if (val) {
+            *val++ = 0;
+            if (os_setting_set(arg, (int32_t)strtol(val, NULL, 10)) == ESP_OK) {
+                printf("ok set\n");
+                return;
+            }
+        }
+    } else if (!strcmp(line, "mem")) {
+        static const struct { const char *name; uint32_t caps; } kinds[] = {
+            { "internal", MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT }, { "dma", MALLOC_CAP_DMA },
+            { "psram", MALLOC_CAP_SPIRAM },
+        };
+        for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+            printf("%-8s free %7u  largest %7u  min %7u  total %7u\n", kinds[i].name,
+                   (unsigned)heap_caps_get_free_size(kinds[i].caps), (unsigned)heap_caps_get_largest_free_block(kinds[i].caps),
+                   (unsigned)heap_caps_get_minimum_free_size(kinds[i].caps), (unsigned)heap_caps_get_total_size(kinds[i].caps));
+        }
+#if CONFIG_HEAP_TASK_TRACKING
+        {   /* With CONFIG_HEAP_TASK_TRACKING (diagnostic builds): who holds internal RAM and PSRAM */
+            static task_stat_t tasks[32];
+            static heap_stat_t heaps[256];
+            static heap_task_block_t blocks[1];
+            heap_all_tasks_stat_t all = { .task_count = 32, .stat_arr = tasks, .heap_count = 256,
+                                          .heap_stat_start = heaps, .alloc_count = 0, .alloc_stat_start = blocks };
+            if (heap_caps_get_all_task_stat(&all) == ESP_OK) {
+                for (size_t t = 0; t < all.task_count; t++) {
+                    size_t in = 0, ps = 0;
+                    for (size_t h = 0; h < tasks[t].heap_count; h++) {
+                        if (tasks[t].heap_stat[h].caps & MALLOC_CAP_SPIRAM) {
+                            ps += tasks[t].heap_stat[h].current_usage;
+                        } else {
+                            in += tasks[t].heap_stat[h].current_usage;
+                        }
+                    }
+                    printf("task %-16s %s internal %7u psram %7u\n", tasks[t].name, tasks[t].is_alive ? "alive" : "dead ",
+                           (unsigned)in, (unsigned)ps);
+                }
+            }
+        }
+#endif
+        printf("ok mem\n");
+        return;
+    } else if (!strcmp(line, "pmu")) {
+        power_dump();
+        printf("ok pmu\n");
+        return;
     } else if (!strcmp(line, "pace") && arg) {
         int mode, row_ns;
         frame_get_pacing(&mode, &row_ns);
@@ -65,7 +216,8 @@ static void run(char *line)
         printf("ok pace %d rowns %d\n", mode, row_ns);
         return;
     }
-    printf("err usage: time <unix> | tz <minutes> | pace <0|1|2> | rowns <ns> | madctl <hex>\n");
+    printf("err usage: time <unix> | tz <minutes> | pace <0|1|2> | rowns <ns> | madctl <hex> | pmu | mem | shot"
+           " | set <key> <value> | tap | swipe | wifi ... | bt [scan|list]\n");
 }
 
 /* Bytes from one line source into its line buffer; runs complete lines */
@@ -109,11 +261,13 @@ static void console_task(void *arg)
 void console_start(void)
 {
     usb_serial_jtag_driver_config_t usb = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+    usb.tx_buffer_size = 4096;  /* screenshots ("shot") stream ~600 KB through the driver */
     const bool usb_ok = usb_serial_jtag_is_driver_installed() || usb_serial_jtag_driver_install(&usb) == ESP_OK;
     const bool uart_ok = uart_is_driver_installed(UART_NUM_0) ||
                          uart_driver_install(UART_NUM_0, 256, 0, 0, NULL, 0) == ESP_OK;
     if (!(usb_ok && uart_ok) ||
-        xTaskCreatePinnedToCore(console_task, "console", 3072, NULL, 1, NULL, 0) != pdPASS) {
+        xTaskCreatePinnedToCoreWithCaps(console_task, "console", 3072, NULL, 1, NULL, 0,
+                                        MALLOC_CAP_SPIRAM) != pdPASS) {
         ESP_LOGW(TAG, "no service console");
     }
 }

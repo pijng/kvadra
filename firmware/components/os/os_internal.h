@@ -45,6 +45,16 @@ typedef enum { POWER_KEY_NONE, POWER_KEY_SHORT, POWER_KEY_LONG } power_key_t;
 power_key_t power_take_key(void);
 /* Cut the power (the PMU turns everything off; PWR turns it back on) */
 void power_off(void);
+/* Print the charger registers (service console "pmu") */
+void power_dump(void);
+
+/* ---- radio services (wifi.c, bt.c): started by os_start, enabled by their settings ---- */
+/* The chip has a radio (false in the emulator: no factory MAC) */
+bool radio_present(void);
+void wifi_start(void);
+void wifi_set_enabled(bool on);
+void bt_start(void);
+void bt_set_enabled(bool on);
 
 /* ---- wallpaper ---- */
 
@@ -118,6 +128,7 @@ void anim_forget(const os_node_t *node);
 void pager_forget(const os_node_t *node);
 void slider_forget(const os_node_t *node);
 void scroll_forget(const os_node_t *node);
+void chart_forget(const os_node_t *node);
 void anim_step(float dt);
 /* (x, y) inside the region the node's children are clipped to (clipping groups) */
 bool scene_contains_clip(const os_node_t *node, int x, int y);
@@ -193,12 +204,26 @@ void scroll_drag(int dy);
 void scroll_release(float vy);
 void scroll_step(float dt);
 
+/* ---- home indicator (the bar at the bottom, shell.c and lock.c) ---- */
+
+#define HOME_BAR_W 180                  /* rest width */
+#define HOME_BAR_H 6
+#define HOME_BAR_R 3
+#define HOME_BAR_GAP 14                 /* gap from the bottom screen edge to the bar */
+#define HOME_BAR_Y (OS_SCREEN_H - HOME_BAR_GAP - HOME_BAR_H)
+#define HOME_BAR_X(w) ((OS_SCREEN_W - (w)) / 2)    /* centred, for the current width */
+
 /* ---- frame loop and shell ---- */
 
 esp_err_t frame_start(void);
 /* Render the current scene: full resolution into full (OS_SCREEN_W x OS_SCREEN_H) and/or half
  * resolution into half (WALLPAPER_W x WALLPAPER_H); either may be NULL */
 void frame_snapshot(uint16_t *full, uint16_t *half);
+/* From any task: render the current screen into out (W x H RGB565, panel byte order) on the UI
+ * task between frames; false on timeout */
+bool frame_capture(uint16_t *out, int timeout_ms);
+/* Hold back the STATS lines (the console streams a screenshot) */
+void frame_quiet(bool quiet);
 float frame_fps(void);
 uint32_t frame_drawn(void);
 /* Once per frame on the UI task: input, events, apps, animations */
@@ -207,6 +232,8 @@ void shell_frame(float dt);
 void shell_stats(char *buf, size_t len);
 /* The screen got locked (lock.c): close the shade and the switcher */
 void shell_on_lock(void);
+/* The text input layer: above the apps, below the lock screen and the status bar */
+os_node_t *shell_text_layer(void);
 
 /* ---- lock screen, sleep, power menu (lock.c) ---- */
 
@@ -226,3 +253,15 @@ void lock_menu_touch(int x, int y);
 void lock_menu_drag(int dx);
 void lock_menu_release(bool tap, int x, int y);
 void lock_stats(char *buf, size_t len);
+
+/* ---- text input sheet (keyboard.c) ---- */
+
+/* A sheet is up (including while it slides away): the shell sends it every touch */
+bool keyboard_open(void);
+void keyboard_down(int x, int y);
+void keyboard_move(int x, int y);
+void keyboard_up(int x, int y);
+/* Once per frame on the UI task: the scrim fade, the caret blink and backspace auto-repeat */
+void keyboard_frame(float dt);
+/* Close now without waiting for the animation (the screen is locking); cb(NULL) is called */
+void keyboard_cancel_now(void);

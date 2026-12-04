@@ -39,7 +39,7 @@ static const char *TAG = "wasm";
 #define HOST_HEAP       0           /* the app has its own malloc (wasi-libc) */
 #define MAX_MODULE      (512 * 1024)
 
-typedef enum { CB_NONE, CB_TAP, CB_SLIDER, CB_ANIM } cb_kind_t;
+typedef enum { CB_NONE, CB_TAP, CB_SLIDER, CB_ANIM, CB_TEXT } cb_kind_t;
 
 typedef struct {
     struct slot *app;
@@ -215,6 +215,42 @@ static void anim_tramp(os_node_t *node, void *ctx)
     call_cb(c, 2, argv);
 }
 
+/*
+ * os_text_input: the text is copied into the app's own heap for the call and freed after it —
+ * the app never sees a system pointer. text == NULL means cancel. The app may be closed while
+ * the sheet is up: then the table entry is gone (the slot was reloaded) and nothing is called.
+ */
+static void text_tramp(const char *text, void *ctx)
+{
+    cb_t *c = ctx;
+    if (!c->app || c->kind != CB_TEXT) {
+        return;
+    }
+    slot_t *a = c->app;
+    const uint32_t fn = c->fn;
+    const uint32_t app_ctx = c->ctx;
+    c->kind = CB_NONE;      /* one shot; freed before the call, which may open another sheet */
+    if (a->dead || !a->inst) {
+        return;
+    }
+    wasm_module_inst_t inst = a->inst;
+    uint32_t addr = 0;
+    if (text) {
+        addr = (uint32_t)wasm_runtime_module_dup_data(inst, text, (uint64_t)strlen(text) + 1);
+        if (!addr) {
+            return;         /* out of app memory: the app gets no callback */
+        }
+    }
+    uint32_t argv[2] = { addr, app_ctx };
+    if (!wasm_runtime_call_indirect(a->env, fn, 2, argv)) {
+        trapped(a, "text callback");
+    }
+    if (addr && a->inst == inst) {
+        /* The callback may have closed the app: the instance and the buffer are gone then */
+        wasm_runtime_module_free(inst, addr);
+    }
+}
+
 /* ---- natives ("env" imports) ---- */
 
 #define APP() ((slot_t *)wasm_runtime_get_custom_data(wasm_runtime_get_module_inst(env)))
@@ -328,6 +364,21 @@ static void n_slider_set(wasm_exec_env_t env, uint32_t h, int32_t value)
     os_node_t *n = NODE(h);
     if (n) {
         os_slider_set(n, value);
+    }
+}
+
+static uint32_t n_chart(wasm_exec_env_t env, uint32_t p, int32_t x, int32_t y, int32_t w, int32_t h, int32_t points,
+                        int32_t min, int32_t max, int32_t color)
+{
+    os_node_t *parent = NODE(p);
+    return parent ? handle_new(APP(), os_node_chart(parent, x, y, w, h, points, min, max, (os_color_t)color)) : 0;
+}
+
+static void n_chart_push(wasm_exec_env_t env, uint32_t h, int32_t value)
+{
+    os_node_t *n = NODE(h);
+    if (n) {
+        os_chart_push(n, value);
     }
 }
 
@@ -499,6 +550,20 @@ static void n_log(wasm_exec_env_t env, const char *text)
     ESP_LOGI(TAG, "%s: %s", APP()->id, text);
 }
 
+static void n_text_input(wasm_exec_env_t env, const char *title, const char *initial, int32_t secret,
+                         const char *done_label, uint32_t fn, uint32_t ctx)
+{
+    slot_t *a = APP();
+    if (!a || !fn) {
+        return;
+    }
+    const int c = cb_new(a, CB_TEXT, fn, ctx);
+    if (c < 0) {
+        return;
+    }
+    os_text_input(title, initial, secret != 0, done_label, text_tramp, &a->cb[c]);
+}
+
 #define NAT(name, fn, sig) { name, (void *)(fn), sig, NULL }
 
 static NativeSymbol s_natives[] = {
@@ -513,6 +578,8 @@ static NativeSymbol s_natives[] = {
     NAT("os_node_slider", n_slider, "(iiiiiiiii)i"),
     NAT("os_node_slider_fill", n_slider_fill, "(iiiiiiiiiii)i"),
     NAT("os_slider_set", n_slider_set, "(ii)"),
+    NAT("os_node_chart", n_chart, "(iiiiiiiii)i"),
+    NAT("os_chart_push", n_chart_push, "(ii)"),
     NAT("os_node_scroll", n_scroll, "(iiiii)i"),
     NAT("os_scroll_content", n_scroll_content, "(i)i"),
     NAT("os_scroll_offset", n_scroll_offset, "(i)i"),
@@ -534,6 +601,7 @@ static NativeSymbol s_natives[] = {
     NAT("os_app_launch", n_app_launch, "($)"),
     NAT("os_app_home", n_app_home, "()"),
     NAT("os_log", n_log, "($)"),
+    NAT("os_text_input", n_text_input, "($$i$ii)"),
 };
 
 /* ---- lifecycle (per-slot trampolines: os_app_t callbacks carry no context) ---- */

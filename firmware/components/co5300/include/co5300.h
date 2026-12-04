@@ -60,6 +60,9 @@ uint16_t *co5300_band_acquire(void);
  */
 void co5300_band_submit(uint16_t *buf, int x, int y, int w, int h);
 
+/* Give a buffer from co5300_band_acquire() back without sending it (used as scratch) */
+void co5300_band_release(uint16_t *buf);
+
 /* Block until every queued transfer has completed and all buffers are back in the pool. */
 void co5300_wait_idle(void);
 

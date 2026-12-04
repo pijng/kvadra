@@ -54,11 +54,18 @@ static inline os_node_t *kit_screen_in(os_node_t *screen, const char *title, con
     os_node_text(page, KIT_MARGIN, KIT_TITLE_Y, OS_FONT_TITLE, OS_ALIGN_LEFT, KIT_TEXT, title);
 
     const int nav_y = OS_SAFE_TOP + 4;
+    /* iOS: the back label must end before the compact title (centred, it shows once scrolled);
+     * a long one becomes «Назад», and without room for that only the chevron stays */
+    const int title_left = OS_SCREEN_W / 2 - os_text_width(OS_FONT_HEADLINE, title) / 2 - 12;
+    if (KIT_MARGIN + 24 + os_text_width(OS_FONT_HEADLINE, back_label) > title_left) {
+        back_label = KIT_MARGIN + 24 + os_text_width(OS_FONT_HEADLINE, "Назад") <= title_left ? "Назад" : "";
+    }
     os_node_icon(screen, KIT_MARGIN - 6, KIT_CENTER(OS_FONT_HEADLINE, nav_y, 40) + 3, OS_ICON_BACK, KIT_ACCENT);
     os_node_text(screen, KIT_MARGIN + 24, KIT_CENTER(OS_FONT_HEADLINE, nav_y, 40), OS_FONT_HEADLINE, OS_ALIGN_LEFT,
                  KIT_ACCENT, back_label);
-    os_node_t *tap = os_node_rect(screen, 0, OS_SAFE_TOP - 4, 40 + os_text_width(OS_FONT_HEADLINE, back_label),
-                                  OS_TOUCH_MIN, 0, KIT_BG);
+    /* At least 100 px wide: a chevron alone is still an easy target */
+    const int tap_w = 40 + os_text_width(OS_FONT_HEADLINE, back_label);
+    os_node_t *tap = os_node_rect(screen, 0, OS_SAFE_TOP - 4, tap_w > 100 ? tap_w : 100, OS_TOUCH_MIN, 0, KIT_BG);
     os_node_set_opacity(tap, 0);   /* tap area only */
     os_node_on_tap(tap, back, back_ctx);
     os_node_t *compact = os_node_group(screen, OS_SCREEN_W / 2, KIT_CENTER(OS_FONT_HEADLINE, nav_y, 40));

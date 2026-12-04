@@ -104,10 +104,11 @@ def phosphor(name, style="fill", scale=1.0):
 
 
 def icon_battery(d, s, w, h):
-    # Outline 30x14 plus a cap; the level is drawn by the system inside (x 3..27, y 3..11)
-    d.rounded_rectangle([0.5 * s, 0.5 * s, 30 * s - 0.5 * s, 14 * s - 0.5 * s], radius=4 * s, outline=255,
-                        width=int(1.4 * s))
-    d.rounded_rectangle([31.2 * s, 4.5 * s, 33 * s, 9.5 * s], radius=1 * s, fill=255)
+    # 41x18: rounded 38x18 body with a 1.6 px outline and a 2.5x7 cap on the right;
+    # the level is drawn by the system inside the body (x 3..35, y 3..15)
+    d.rounded_rectangle([0.5 * s, 0.5 * s, 37.5 * s, 17.5 * s], radius=5 * s, outline=255,
+                        width=int(1.6 * s))
+    d.rounded_rectangle([38 * s, 5.5 * s, 40.5 * s, 12.5 * s], radius=1 * s, fill=255)
 
 
 ICONS = [
@@ -115,7 +116,7 @@ ICONS = [
     ("OS_ICON_STATUS_WIFI", 26, 26, phosphor("wifi-high", "bold")),
     ("OS_ICON_STATUS_BT", 24, 24, phosphor("bluetooth", "bold")),
     ("OS_ICON_STATUS_MIC_OFF", 24, 24, phosphor("microphone-slash")),
-    ("OS_ICON_BATTERY", 33, 14, icon_battery),
+    ("OS_ICON_BATTERY", 41, 18, icon_battery),
     ("OS_ICON_BOLT", 16, 16, phosphor("lightning")),
     # control center buttons and sliders
     ("OS_ICON_WIFI", 36, 36, phosphor("wifi-high", "bold")),
@@ -146,6 +147,17 @@ ICONS = [
     # buttons in apps
     ("OS_ICON_PLUS", 36, 36, phosphor("plus", "bold")),
     ("OS_ICON_MINUS", 36, 36, phosphor("minus", "bold")),
+    # keyboard and text fields
+    ("OS_ICON_KEY_BACKSPACE", 28, 28, phosphor("backspace", "bold")),
+    ("OS_ICON_KEY_SHIFT", 26, 26, phosphor("arrow-fat-up", "bold")),
+    ("OS_ICON_KEY_LANG", 26, 26, phosphor("globe", "bold")),
+    ("OS_ICON_EYE", 26, 26, phosphor("eye", "bold")),
+    ("OS_ICON_EYE_OFF", 26, 26, phosphor("eye-slash", "bold")),
+    # Wi-Fi signal 1..3 bars (lists and the status bar) and the lock of secured networks
+    ("OS_ICON_WIFI_1", 26, 26, phosphor("wifi-low", "bold")),
+    ("OS_ICON_WIFI_2", 26, 26, phosphor("wifi-medium", "bold")),
+    ("OS_ICON_WIFI_3", 26, 26, phosphor("wifi-high", "bold")),
+    ("OS_ICON_LOCK_SMALL", 18, 18, phosphor("lock-simple", "fill")),
     # app icons (on a 112 px tile)
     ("OS_ICON_GEAR", 64, 64, phosphor("gear-six")),
     ("OS_ICON_CHIP", 64, 64, phosphor("cpu")),

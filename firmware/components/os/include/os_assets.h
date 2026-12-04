@@ -18,7 +18,7 @@ typedef enum {
     OS_ICON_STATUS_WIFI,   /* 26x26 */
     OS_ICON_STATUS_BT,   /* 24x24 */
     OS_ICON_STATUS_MIC_OFF,   /* 24x24 */
-    OS_ICON_BATTERY,   /* 33x14 */
+    OS_ICON_BATTERY,   /* 41x18 */
     OS_ICON_BOLT,   /* 16x16 */
     OS_ICON_WIFI,   /* 36x36 */
     OS_ICON_BLUETOOTH,   /* 36x36 */
@@ -44,6 +44,15 @@ typedef enum {
     OS_ICON_CLOSE,   /* 32x32 */
     OS_ICON_PLUS,   /* 36x36 */
     OS_ICON_MINUS,   /* 36x36 */
+    OS_ICON_KEY_BACKSPACE,   /* 28x28 */
+    OS_ICON_KEY_SHIFT,   /* 26x26 */
+    OS_ICON_KEY_LANG,   /* 26x26 */
+    OS_ICON_EYE,   /* 26x26 */
+    OS_ICON_EYE_OFF,   /* 26x26 */
+    OS_ICON_WIFI_1,   /* 26x26 */
+    OS_ICON_WIFI_2,   /* 26x26 */
+    OS_ICON_WIFI_3,   /* 26x26 */
+    OS_ICON_LOCK_SMALL,   /* 18x18 */
     OS_ICON_GEAR,   /* 64x64 */
     OS_ICON_CHIP,   /* 64x64 */
     OS_ICON_HASH,   /* 64x64 */

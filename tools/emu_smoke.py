@@ -13,9 +13,10 @@ Checks:
   - the quick settings shade: opens by a pull from the top edge, tiles toggle on tap, closes by
     swipe up, by tap below it, and springs back after a short slow pull;
   - home screen pages: swiped sideways;
-  - apps: an icon opens Settings / System, Settings changes brightness and switches, the shade
-    works over an app and the app follows changes made there; home by the back button, by a
-    swipe from the left edge and by a flick up from the bottom; apps keep running;
+  - apps: an icon opens Settings, Settings changes brightness and switches, the Система row
+    opens the system screen with memory charts, the shade works over an app and the app follows
+    changes made there; home by the back button, by a swipe from the left edge and by a flick up
+    from the bottom; apps keep running;
   - app switcher: a slow pull up from the bottom opens it with a card per running app, a tap on
     a card opens that app, a card flicked up closes its app, a tap outside goes home;
   - lock screen and sleep: PWR puts the screen to sleep (always-on clock), a tap wakes it to the
@@ -384,8 +385,9 @@ def main():
         expect("swipe 400 240 80 240 300", {"page": 1}, "swipe left shows the second home page")
         expect("swipe 80 240 400 240 300", {"page": 0}, "swipe right goes back to the first page")
 
-        # Apps: icons (Settings 128,132 / System 352,132). Settings is a list of sections
-        # (Wi-Fi 194, Bluetooth 262, Экран 354, Звук 422) that open screens of their own.
+        # Apps: the Settings icon (128,132). Settings is a list of sections
+        # (Wi-Fi 194, Bluetooth 262, Экран 354, Звук 422, Система 514 after scrolling) that
+        # open screens of their own.
         expect("tap 128 132", {"app": "settings", "running": 1}, "the icon opens Settings")
         ctl.call("shot " + os.path.join(args.out, "settings_main.ppm"))
         ui_after("tap 240 354")                                          # Экран
@@ -420,26 +422,26 @@ def main():
         expect_pixel(path, 390, 294, (48, 209, 88), "Settings follows the change made in Control Center")
         expect("swipe 4 240 300 240 300", {"app": "settings", "running": 1}, "swipe from the left edge goes back a screen")
         expect("swipe 4 240 300 240 300", {"app": "launcher", "running": 1}, "on the first screen it goes home")
-        expect("tap 352 132", {"app": "system", "running": 2}, "the icon opens System")
-        ctl.call("shot " + os.path.join(args.out, "system.ppm"))
-        expect("tap 60 72", {"app": "launcher", "running": 2}, "the back button goes home")
-        expect("tap 128 132", {"app": "settings", "running": 2}, "Settings comes back without a restart")
-        expect("swipe 240 476 240 300 120", {"app": "launcher", "switcher": 0, "running": 2},
+        # The System screen is now the last section row of Settings. Its row sits at y 480 in
+        # the list; the list scrolls to a 180 px offset (END_PAD + the 28 px safe-area gap), so
+        # the row is tapped at y 514 - 180 = 334. The memory charts fill once per second under it.
+        expect("tap 128 132", {"app": "settings", "running": 1}, "Settings comes back without a restart")
+        ui_after("swipe 240 400 240 200 400")                           # scroll the list to its end
+        expect("tap 240 334", {"app": "settings"}, "the Система row opens the system screen")
+        ctl.call("shot " + os.path.join(args.out, "settings_system.ppm"))
+        expect("tap 60 72", {"app": "settings"}, "the back link returns to the section list")
+        expect("swipe 240 476 240 300 120", {"app": "launcher", "switcher": 0, "running": 1},
                "a flick up from the bottom goes home")
 
-        # App switcher
-        expect("swipe 240 476 240 250 1200", {"switcher": 1, "cards": 2}, "a slow pull up opens the switcher")
+        # App switcher: one running app (Settings)
+        expect("swipe 240 476 240 250 1200", {"switcher": 1, "cards": 1}, "a slow pull up opens the switcher")
         ctl.call("shot " + os.path.join(args.out, "switcher.ppm"))
-        expect("tap 240 248", {"app": "settings", "switcher": 0}, "a tap on the front card opens its app")
-        expect("swipe 240 476 240 250 1200", {"switcher": 1, "cards": 2, "app": "launcher"},
-               "the pull from an app opens the switcher")
-        expect("swipe 240 300 240 40 200", {"switcher": 1, "cards": 1, "running": 1},
-               "a card flicked up closes its app")
-        expect("tap 240 440", {"switcher": 0, "app": "launcher", "running": 1}, "a tap outside the cards goes home")
+        expect("tap 240 430", {"switcher": 0, "app": "launcher", "running": 1}, "a tap outside the cards goes home")
         expect("swipe 240 476 240 250 1200", {"switcher": 1, "cards": 1, "app": "launcher"},
                "a slow pull up on the home screen opens the switcher")
-        expect("swipe 240 476 240 300 300", {"switcher": 0, "app": "launcher"}, "a swipe up in the switcher goes home")
-        expect("swipe 240 476 240 250 1200", {"switcher": 1, "cards": 1}, "the switcher opens with one card")
+        expect("tap 240 248", {"app": "settings", "switcher": 0}, "a tap on the front card opens its app")
+        expect("swipe 240 476 240 250 1200", {"switcher": 1, "cards": 1, "app": "launcher"},
+               "the pull from an app opens the switcher")
         expect("swipe 240 300 240 40 200", {"switcher": 0, "cards": 0, "running": 0, "app": "launcher"},
                "closing the last card goes straight home")
         # Brightness slider in Control Center (x 136..288, y 112..432): dragging down lowers it,
@@ -453,9 +455,9 @@ def main():
         final_bright = got["bright"]
         expect("tap 240 450", {"shade": 0}, "a tap on empty glass closes it")
 
-        # Installed WASM app (apps/counter, from the /storage image): opens from its icon (third
+        # Installed WASM app (apps/counter, from the /storage image): opens from its icon (second
         # slot), taps reach it (+ 384,224 / − 96,224), nav push, back gesture, home
-        expect("tap 128 310", {"app": "counter"}, "the WASM app opens from its icon")
+        expect("tap 352 132", {"app": "counter"}, "the WASM app opens from its icon")
         for _ in range(3):
             ui_after("tap 384 224")
         expect("tap 96 224", {"app": "counter"}, "taps reach the WASM app")

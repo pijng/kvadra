@@ -74,6 +74,9 @@ typedef enum {
     OS_EVT_APP_STARTED,         /* key = app id */
     OS_EVT_APP_STOPPED,         /* key = app id */
     OS_EVT_BATTERY,             /* value = percent | OS_BATTERY_CHARGING */
+    OS_EVT_WIFI,                /* value = os_wifi_state_t: the connection state changed */
+    OS_EVT_WIFI_SCAN_DONE,      /* value = number of networks found (os_wifi_scan_results) */
+    OS_EVT_BT_SCAN_DONE,        /* value = number of devices found (os_bt_scan_results) */
 } os_event_id_t;
 
 #define OS_BATTERY_CHARGING 0x100
@@ -228,6 +231,73 @@ void os_app_set_icon_node(const os_app_t *app, os_node_t *node);
 /* A line in the system log (serial console), tagged with the app */
 void os_log(const char *text);
 
+/*
+ * Chart: the last `points` values as columns (iOS battery-chart style), newest on the right, in a
+ * w x h box; values in min..max (clamped), columns in `color`, a faint baseline. Push values with
+ * os_chart_push; the chart keeps them (no app storage needed).
+ */
+os_node_t *os_node_chart(os_node_t *parent, int x, int y, int w, int h, int points, int32_t min, int32_t max,
+                         os_color_t color);
+void os_chart_push(os_node_t *chart, int32_t value);
+
+/*
+ * Text input, iOS style: a sheet slides up over everything with a title, one text field and the
+ * on-screen keyboard (Russian / English letters, digits and symbols). «Отмена» on the left closes
+ * it with cb(NULL); done_label (e.g. "Подключиться") on the right, active once the text is not
+ * empty, closes it with cb(text). secret: the field shows dots with an eye button to reveal.
+ * One sheet at a time (a second call while open is ignored). Max 63 bytes of UTF-8.
+ */
+typedef void (*os_text_input_cb_t)(const char *text, void *ctx);
+void os_text_input(const char *title, const char *initial, bool secret, const char *done_label,
+                   os_text_input_cb_t cb, void *ctx);
+
+/* ---- Wi-Fi (follows OS_SETTING_WIFI; the system reconnects to the saved network) ---- */
+
+typedef enum { OS_WIFI_OFF, OS_WIFI_DISCONNECTED, OS_WIFI_CONNECTING, OS_WIFI_CONNECTED, OS_WIFI_FAILED } os_wifi_state_t;
+
+typedef struct {
+    char ssid[33];
+    int8_t rssi;                /* dBm */
+    bool secure;                /* needs a password */
+    bool saved;                 /* credentials are stored */
+} os_wifi_ap_t;
+
+typedef struct {
+    os_wifi_state_t state;
+    char ssid[33];              /* current or last network */
+    int8_t rssi;                /* dBm, when connected */
+    char ip[16];                /* dotted IPv4, when connected */
+    char mac[18];               /* this device */
+} os_wifi_status_t;
+
+/* Start a scan (only while Wi-Fi is on); OS_EVT_WIFI_SCAN_DONE when finished */
+void os_wifi_scan(void);
+/* Networks of the last scan: one entry per SSID (strongest), strongest first; returns the count */
+size_t os_wifi_scan_results(os_wifi_ap_t *out, size_t max);
+/* Connect (password may be NULL or "" for open networks); the credentials are saved once the
+ * connection succeeds. Progress via OS_EVT_WIFI. */
+esp_err_t os_wifi_connect(const char *ssid, const char *password);
+/* Forget a saved network (disconnects if it is the current one) */
+void os_wifi_forget(const char *ssid);
+void os_wifi_get_status(os_wifi_status_t *out);
+/* Signal 0..3 bars for an RSSI (status bar, lists) */
+int os_wifi_bars(int rssi);
+
+/* ---- Bluetooth (follows OS_SETTING_BT) ---- */
+
+typedef struct {
+    uint8_t addr[6];
+    char name[32];              /* advertised name, "" if none */
+    int8_t rssi;
+} os_bt_device_t;
+
+/* Scan for nearby Bluetooth LE devices for `seconds`; OS_EVT_BT_SCAN_DONE when finished */
+void os_bt_scan(int seconds);
+/* Devices of the last scan, named ones first, then by signal; returns the count */
+size_t os_bt_scan_results(os_bt_device_t *out, size_t max);
+/* This device's Bluetooth address as text, "" when Bluetooth is off */
+void os_bt_get_address(char out[18]);
+
 /* ---- system status ---- */
 
 typedef struct {
@@ -235,6 +305,8 @@ typedef struct {
     uint32_t frames_drawn;      /* frames that sent pixels, since boot */
     size_t free_internal;       /* bytes */
     size_t free_psram;
+    size_t total_internal;      /* heap size, bytes */
+    size_t total_psram;
     uint64_t storage_total;     /* app storage partition, bytes */
     uint64_t storage_free;
     const char *firmware_version;

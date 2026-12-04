@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "apps.h"
+#include "esp_timer.h"
 #include "ui_kit.h"
 
 #define Y0              KIT_CONTENT_Y
@@ -13,6 +14,34 @@
 /* Экран: brightness, auto-lock (with a two-line footer), always-on display */
 #define AUTOLOCK_Y      (ROW(1) + KIT_SECTION_GAP)
 #define AOD_Y           (AUTOLOCK_Y + KIT_ROW_H + KIT_SECTION_GAP + 48)   /* + the footer */
+
+/* Wi-Fi and Bluetooth screens: the radio services own the lists; the app only draws them */
+#define WIFI_NETS_MAX       12
+#define WIFI_SCAN_MAX       24          /* scan buffer; the list shows 12 without the current net */
+#define WIFI_SCAN_EVERY_S   10
+#define WIFI_SCAN_TIMEOUT_S 8
+#define BT_DEV_MAX          16
+#define BT_SCAN_S           8
+#define BT_SCAN_TIMEOUT_S   10
+#define BT_WAIT_S           2           /* address still empty this long after opening: no radio */
+#define TEXT_MAX            96
+
+enum { WIFI_D_SSID, WIFI_D_IP, WIFI_D_SIGNAL, WIFI_D_MAC, WIFI_D_LINES };
+
+/* Экран «Система»: две карточки с графиками за последние 60 с, по точке в секунду */
+#define SYS_PERF_ROWS   3               /* fps, RAM, PSRAM */
+#define SYS_DEV_ROWS    4               /* storage, battery, firmware, uptime */
+#define MEM_POINTS      60
+#define CHART_H         96
+#define CHART_INSET     12
+#define CHART_TOP       10
+#define CHART_CAPTION   25              /* OS_FONT_CAPTION line height */
+#define CHART_GAP       7
+#define CHART_BOTTOM    12
+#define CHART_CARD_H    (CHART_TOP + CHART_CAPTION + CHART_GAP + CHART_H + CHART_BOTTOM)
+#define CHART_GAP_Y     20
+
+enum { SYS_FPS, SYS_RAM, SYS_PSRAM, SYS_STORAGE, SYS_BATTERY, SYS_FIRMWARE, SYS_UPTIME, SYS_LINES };
 
 /* iOS settings plaque colours (exact in RGB565) */
 #define PLAQUE_BLUE     OS_RGB(0, 120, 248)
@@ -35,6 +64,28 @@ static struct {
     kit_switch_t wifi, bt, mic, aod;
     os_node_t *bright, *volume, *autolock_value;
     os_node_t *check[AUTOLOCK_N];
+    /* Wi-Fi screen (pointers are NULL while it is not open) */
+    os_node_t *wifi_page, *wifi_body;
+    os_node_t *wifi_detail_values[WIFI_D_LINES];
+    char wifi_detail_ssid[33];
+    os_wifi_ap_t wifi_scan_all[WIFI_SCAN_MAX];
+    size_t wifi_scan_count;
+    os_wifi_ap_t wifi_nets[WIFI_NETS_MAX];
+    size_t wifi_nets_count;
+    bool wifi_scanning, wifi_failed;
+    int wifi_scan_ticks, wifi_scan_in;
+    char wifi_error_ssid[33];
+    char wifi_pw_title[TEXT_MAX], wifi_pw_ssid[33];
+    /* Bluetooth screen (pointers are NULL while it is not open) */
+    os_node_t *bt_page, *bt_body, *bt_addr_value;
+    bool bt_scanning, bt_unavailable;
+    int bt_ticks, bt_scan_ticks;
+    os_bt_device_t bt_devs[BT_DEV_MAX];
+    size_t bt_dev_count;
+    /* «Система» screen (NULL when it is not open) */
+    os_node_t *sys_values[SYS_LINES];
+    os_node_t *sys_ram_caption, *sys_psram_caption;
+    os_node_t *sys_ram_chart, *sys_psram_chart;
 } s;
 
 static const char *autolock_name(void)
@@ -48,10 +99,64 @@ static const char *autolock_name(void)
     return "";
 }
 
+/* Shorten src with a trailing ellipsis until it fits max_w px in font */
+static void fit_text(char *out, size_t cap, const char *src, os_font_t font, int max_w)
+{
+    snprintf(out, cap, "%s", src ? src : "");
+    if (os_text_width(font, out) <= max_w) {
+        return;
+    }
+    size_t n = strlen(out);
+    char tmp[TEXT_MAX];
+    while (n > 0) {
+        do {
+            n--;
+        } while (n > 0 && ((unsigned char)out[n] & 0xC0) == 0x80);
+        out[n] = '\0';
+        snprintf(tmp, sizeof(tmp), "%s…", out);
+        if (os_text_width(font, tmp) <= max_w || n == 0) {
+            snprintf(out, cap, "%s", tmp);
+            return;
+        }
+    }
+}
+
+/* Signal bars icon: the 1/2/3-bar icons cover the whole range (weakest network included) */
+static os_icon_t wifi_bar_icon(int rssi)
+{
+    const int bars = os_wifi_bars(rssi);
+    return bars >= 3 ? OS_ICON_WIFI_3 : bars == 2 ? OS_ICON_WIFI_2 : OS_ICON_WIFI_1;
+}
+
+/* Secure flag of a scanned network; known is false when it was not in the last scan */
+static bool wifi_secure(const char *ssid, bool *known)
+{
+    for (size_t i = 0; i < s.wifi_scan_count; i++) {
+        if (!strcmp(s.wifi_scan_all[i].ssid, ssid)) {
+            *known = true;
+            return s.wifi_scan_all[i].secure;
+        }
+    }
+    *known = false;
+    return false;
+}
+
 static void refresh(void)
 {
     const bool wifi = os_setting_get(OS_SETTING_WIFI, 0), bt = os_setting_get(OS_SETTING_BT, 0);
-    os_node_set_text(s.wifi_value, wifi ? "Вкл." : "Выкл.");
+    char value[TEXT_MAX];
+    if (!wifi) {
+        snprintf(value, sizeof(value), "Выкл.");
+    } else {
+        os_wifi_status_t st;
+        os_wifi_get_status(&st);
+        if (st.state == OS_WIFI_CONNECTED && st.ssid[0]) {
+            fit_text(value, sizeof(value), st.ssid, OS_FONT_BODY, 150);
+        } else {
+            snprintf(value, sizeof(value), "Не подключено");
+        }
+    }
+    os_node_set_text(s.wifi_value, value);
     os_node_set_text(s.bt_value, bt ? "Вкл." : "Выкл.");
     kit_switch_set(&s.wifi, wifi, Y0);
     kit_switch_set(&s.bt, bt, Y0);
@@ -67,6 +172,55 @@ static void refresh(void)
         if (s.check[i]) {
             os_node_set_visible(s.check[i], AUTOLOCK[i].seconds == v);
         }
+    }
+}
+
+/* «Система»: values and the two memory charts, once per second while the screen is open */
+static void refresh_system(void)
+{
+    if (!s.sys_values[SYS_FPS]) {
+        return;
+    }
+    os_status_t st;
+    os_get_status(&st);
+    const uint64_t up = (uint64_t)(esp_timer_get_time() / 1000000);
+    char buf[80];   /* Cyrillic captions are 2 bytes per letter */
+
+    snprintf(buf, sizeof(buf), "%.1f", (double)st.fps);
+    os_node_set_text(s.sys_values[SYS_FPS], buf);
+    snprintf(buf, sizeof(buf), "%u КБ", (unsigned)(st.free_internal / 1024));
+    os_node_set_text(s.sys_values[SYS_RAM], buf);
+    snprintf(buf, sizeof(buf), "%.1f МБ", st.free_psram / 1048576.0);
+    os_node_set_text(s.sys_values[SYS_PSRAM], buf);
+    snprintf(buf, sizeof(buf), "%.1f МБ", st.storage_free / 1048576.0);
+    os_node_set_text(s.sys_values[SYS_STORAGE], buf);
+    if (st.battery_percent < 0) {
+        snprintf(buf, sizeof(buf), "—");
+    } else {
+        snprintf(buf, sizeof(buf), "%d%%%s", st.battery_percent, st.charging ? ", заряд" : "");
+    }
+    os_node_set_text(s.sys_values[SYS_BATTERY], buf);
+    snprintf(buf, sizeof(buf), "%.12s (%.8s)", st.firmware_version, st.firmware_slot);
+    os_node_set_text(s.sys_values[SYS_FIRMWARE], buf);
+    snprintf(buf, sizeof(buf), "%02u:%02u:%02u", (unsigned)(up / 3600), (unsigned)(up / 60 % 60), (unsigned)(up % 60));
+    os_node_set_text(s.sys_values[SYS_UPTIME], buf);
+
+    const size_t used_int = st.total_internal - st.free_internal, used_ps = st.total_psram - st.free_psram;
+    if (s.sys_ram_caption) {
+        snprintf(buf, sizeof(buf), "Внутренняя: занято %u из %u КБ", (unsigned)(used_int / 1024),
+                 (unsigned)(st.total_internal / 1024));
+        os_node_set_text(s.sys_ram_caption, buf);
+    }
+    if (s.sys_psram_caption) {
+        snprintf(buf, sizeof(buf), "PSRAM: занято %.1f из %.1f МБ", used_ps / 1048576.0, st.total_psram / 1048576.0);
+        os_node_set_text(s.sys_psram_caption, buf);
+    }
+    /* 60 s of history, used KB */
+    if (s.sys_ram_chart) {
+        os_chart_push(s.sys_ram_chart, (int32_t)(used_int / 1024));
+    }
+    if (s.sys_psram_chart) {
+        os_chart_push(s.sys_psram_chart, (int32_t)(used_ps / 1024));
     }
 }
 
@@ -109,11 +263,274 @@ static os_node_t *slider_row(os_node_t *page, int y, os_icon_t small, os_icon_t 
     return os_node_slider(page, sx, mid, x1 - lw - OS_SPACE_M - sx, min, max, value, slider_changed, (void *)key);
 }
 
+/* A rounded card with a caption on top and a full-width chart under it; returns the chart */
+static os_node_t *chart_card(os_node_t *page, int y, os_node_t **caption, const char *label, int min, int max,
+                             os_color_t color)
+{
+    os_node_rect(page, KIT_MARGIN, y, OS_SCREEN_W - 2 * KIT_MARGIN, CHART_CARD_H, OS_RADIUS_M, KIT_GROUP);
+    *caption = os_node_text(page, KIT_MARGIN + KIT_INSET, y + CHART_TOP, OS_FONT_CAPTION, OS_ALIGN_LEFT,
+                            KIT_SECONDARY, label);
+    return os_node_chart(page, KIT_MARGIN + CHART_INSET, y + CHART_TOP + CHART_CAPTION + CHART_GAP,
+                         OS_SCREEN_W - 2 * KIT_MARGIN - 2 * CHART_INSET, CHART_H, MEM_POINTS, min, max, color);
+}
+
 /* ---- screens ---- */
+
+/* A caption with a trailing «Поиск…» while a scan runs (both share the caption line) */
+static void search_caption(os_node_t *page, int y, const char *caption, bool scanning)
+{
+    kit_caption(page, y, caption);
+    if (scanning) {
+        os_node_text(page, OS_SCREEN_W - KIT_MARGIN - KIT_INSET, y - 32, OS_FONT_CAPTION, OS_ALIGN_RIGHT,
+                     KIT_SECONDARY, "Поиск…");
+    }
+}
+
+/* One grey row for an empty list */
+static void empty_row(os_node_t *page, int y, const char *text)
+{
+    os_node_text(page, OS_SCREEN_W / 2, KIT_CENTER(OS_FONT_BODY, y, KIT_ROW_H), OS_FONT_BODY, OS_ALIGN_CENTER,
+                 KIT_SECONDARY, text);
+}
+
+/* ---- Wi-Fi ---- */
+
+static void wifi_detail_closed(void)
+{
+    memset(s.wifi_detail_values, 0, sizeof(s.wifi_detail_values));
+    s.wifi_detail_ssid[0] = '\0';
+}
+
+/* Values on the network details screen, from the current status of that network */
+static void wifi_detail_refresh(void)
+{
+    if (!s.wifi_detail_values[WIFI_D_SSID]) {
+        return;
+    }
+    os_wifi_status_t st;
+    os_wifi_get_status(&st);
+    const bool same = st.state == OS_WIFI_CONNECTED && !strcmp(st.ssid, s.wifi_detail_ssid);
+    char buf[TEXT_MAX];
+    fit_text(buf, sizeof(buf), s.wifi_detail_ssid, OS_FONT_BODY, 300);
+    os_node_set_text(s.wifi_detail_values[WIFI_D_SSID], buf);
+    os_node_set_text(s.wifi_detail_values[WIFI_D_IP], same && st.ip[0] ? st.ip : "—");
+    if (same) {
+        snprintf(buf, sizeof(buf), "%d дБм", st.rssi);
+        os_node_set_text(s.wifi_detail_values[WIFI_D_SIGNAL], buf);
+    } else {
+        os_node_set_text(s.wifi_detail_values[WIFI_D_SIGNAL], "—");
+    }
+    os_node_set_text(s.wifi_detail_values[WIFI_D_MAC], st.mac[0] ? st.mac : "—");
+}
+
+static void wifi_forget_tap(os_node_t *node, void *ctx)
+{
+    (void)node;
+    (void)ctx;
+    if (s.wifi_detail_ssid[0]) {
+        os_wifi_forget(s.wifi_detail_ssid);
+    }
+    kit_nav_pop(&s.nav);
+}
+
+static void wifi_details_tap(os_node_t *node, void *ctx)
+{
+    (void)node;
+    (void)ctx;
+    os_wifi_status_t st;
+    os_wifi_get_status(&st);
+    if (st.state != OS_WIFI_CONNECTED || !st.ssid[0]) {
+        return;
+    }
+    os_node_t *page = kit_nav_push(&s.nav, "Сеть", wifi_detail_closed);
+    if (!page) {
+        return;
+    }
+    snprintf(s.wifi_detail_ssid, sizeof(s.wifi_detail_ssid), "%s", st.ssid);
+    kit_group(page, Y0, WIFI_D_LINES);
+    s.wifi_detail_values[WIFI_D_SSID] = kit_value_row(page, ROW(0), "Сеть", "");
+    s.wifi_detail_values[WIFI_D_IP] = kit_value_row(page, ROW(1), "IP-адрес", "");
+    s.wifi_detail_values[WIFI_D_SIGNAL] = kit_value_row(page, ROW(2), "Сигнал", "");
+    s.wifi_detail_values[WIFI_D_MAC] = kit_value_row(page, ROW(3), "MAC-адрес", "");
+    const int forget_y = Y0 + WIFI_D_LINES * KIT_ROW_H + KIT_SECTION_GAP;
+    kit_group(page, forget_y, 1);
+    os_node_t *row = os_node_rect(page, KIT_MARGIN, forget_y, OS_SCREEN_W - 2 * KIT_MARGIN, KIT_ROW_H, 0, KIT_GROUP);
+    os_node_set_opacity(row, 0);
+    os_node_on_tap(row, wifi_forget_tap, NULL);
+    os_node_text(page, OS_SCREEN_W / 2, KIT_CENTER(OS_FONT_BODY, forget_y, KIT_ROW_H), OS_FONT_BODY,
+                 OS_ALIGN_CENTER, OS_COLOR_RED, "Забыть эту сеть");
+    wifi_detail_refresh();
+}
+
+static void wifi_password_done(const char *text, void *ctx)
+{
+    (void)ctx;
+    if (!text || !text[0]) {
+        return;
+    }
+    os_wifi_connect(s.wifi_pw_ssid, text);
+}
+
+/* A network row was tapped: ask for the password unless it is open or already saved */
+static void wifi_net_tap(os_node_t *node, void *ctx)
+{
+    (void)node;
+    const size_t idx = (size_t)(intptr_t)ctx;
+    if (idx >= s.wifi_nets_count) {
+        return;
+    }
+    const os_wifi_ap_t *ap = &s.wifi_nets[idx];
+    s.wifi_failed = false;
+    if (ap->secure && !ap->saved) {
+        snprintf(s.wifi_pw_ssid, sizeof(s.wifi_pw_ssid), "%s", ap->ssid);
+        snprintf(s.wifi_pw_title, sizeof(s.wifi_pw_title), "Пароль для «%s»", ap->ssid);
+        os_text_input(s.wifi_pw_title, "", true, "Подключиться", wifi_password_done, NULL);
+    } else {
+        os_wifi_connect(ap->ssid, NULL);
+    }
+}
+
+/* Second row of the switch group: the current network, or the one being connected to */
+static void wifi_current_row(os_node_t *page, int y, const os_wifi_status_t *st)
+{
+    os_node_t *row = os_node_rect(page, KIT_MARGIN, y, OS_SCREEN_W - 2 * KIT_MARGIN, KIT_ROW_H, 0, KIT_GROUP);
+    os_node_set_opacity(row, 0);
+    const int ty = KIT_CENTER(OS_FONT_BODY, y, KIT_ROW_H);
+    int x = KIT_MARGIN + KIT_INSET;
+    char text[TEXT_MAX];
+    if (st->state == OS_WIFI_CONNECTED) {
+        os_node_on_tap(row, wifi_details_tap, NULL);
+        int cw, ch;
+        os_icon_size(OS_ICON_CHECK, &cw, &ch);
+        os_node_icon(page, x, y + (KIT_ROW_H - ch) / 2, OS_ICON_CHECK, KIT_ACCENT);
+        x += cw + OS_SPACE_S;
+        int right = OS_SCREEN_W - KIT_MARGIN - KIT_INSET;
+        const os_icon_t bars = wifi_bar_icon(st->rssi);
+        int bw, bh;
+        os_icon_size(bars, &bw, &bh);
+        os_node_icon(page, right - bw, y + (KIT_ROW_H - bh) / 2, bars, KIT_SECONDARY);
+        right -= bw + OS_SPACE_S;
+        bool known = false;
+        if (wifi_secure(st->ssid, &known) && known) {
+            int lw, lh;
+            os_icon_size(OS_ICON_LOCK_SMALL, &lw, &lh);
+            os_node_icon(page, right - lw, y + (KIT_ROW_H - lh) / 2, OS_ICON_LOCK_SMALL, KIT_SECONDARY);
+            right -= lw + OS_SPACE_S;
+        }
+        fit_text(text, sizeof(text), st->ssid, OS_FONT_BODY, right - x);
+        os_node_text(page, x, ty, OS_FONT_BODY, OS_ALIGN_LEFT, KIT_TEXT, text);
+    } else {
+        const char *state = "Подключение…";
+        const int right = OS_SCREEN_W - KIT_MARGIN - KIT_INSET;
+        fit_text(text, sizeof(text), st->ssid, OS_FONT_BODY,
+                 right - os_text_width(OS_FONT_BODY, state) - OS_SPACE_S - x);
+        os_node_text(page, x, ty, OS_FONT_BODY, OS_ALIGN_LEFT, KIT_TEXT, text);
+        os_node_text(page, right, ty, OS_FONT_BODY, OS_ALIGN_RIGHT, KIT_SECONDARY, state);
+    }
+}
+
+static void wifi_net_row(os_node_t *page, int y, size_t idx)
+{
+    const os_wifi_ap_t *ap = &s.wifi_nets[idx];
+    os_node_t *row = os_node_rect(page, KIT_MARGIN, y, OS_SCREEN_W - 2 * KIT_MARGIN, KIT_ROW_H, 0, KIT_GROUP);
+    os_node_set_opacity(row, 0);
+    os_node_on_tap(row, wifi_net_tap, (void *)(intptr_t)idx);
+    int right = OS_SCREEN_W - KIT_MARGIN - KIT_INSET;
+    const os_icon_t bars = wifi_bar_icon(ap->rssi);
+    int bw, bh;
+    os_icon_size(bars, &bw, &bh);
+    os_node_icon(page, right - bw, y + (KIT_ROW_H - bh) / 2, bars, KIT_SECONDARY);
+    right -= bw + OS_SPACE_S;
+    if (ap->secure) {
+        int lw, lh;
+        os_icon_size(OS_ICON_LOCK_SMALL, &lw, &lh);
+        os_node_icon(page, right - lw, y + (KIT_ROW_H - lh) / 2, OS_ICON_LOCK_SMALL, KIT_SECONDARY);
+        right -= lw + OS_SPACE_S;
+    }
+    char text[TEXT_MAX];
+    fit_text(text, sizeof(text), ap->ssid, OS_FONT_BODY, right - KIT_MARGIN - KIT_INSET);
+    os_node_text(page, KIT_MARGIN + KIT_INSET, KIT_CENTER(OS_FONT_BODY, y, KIT_ROW_H), OS_FONT_BODY, OS_ALIGN_LEFT,
+                 KIT_TEXT, text);
+}
+
+/* Rebuild the whole Wi-Fi page body: the rows depend on the Wi-Fi state and the last scan */
+static void wifi_rebuild(void)
+{
+    if (!s.wifi_page) {
+        return;
+    }
+    if (s.wifi_body) {
+        os_node_destroy(s.wifi_body);
+        s.wifi_body = NULL;
+    }
+    os_node_t *page = s.wifi_body = os_node_group(s.wifi_page, 0, 0);
+    const bool on = os_setting_get(OS_SETTING_WIFI, 0);
+    os_wifi_status_t st;
+    os_wifi_get_status(&st);
+    const bool linked = on && (st.state == OS_WIFI_CONNECTED || st.state == OS_WIFI_CONNECTING);
+    const bool unavailable = on && st.state == OS_WIFI_OFF;
+
+    s.wifi_scan_count = os_wifi_scan_results(s.wifi_scan_all, WIFI_SCAN_MAX);
+    s.wifi_nets_count = 0;
+    for (size_t i = 0; i < s.wifi_scan_count && s.wifi_nets_count < WIFI_NETS_MAX; i++) {
+        if (linked && !strcmp(s.wifi_scan_all[i].ssid, st.ssid)) {
+            continue;
+        }
+        s.wifi_nets[s.wifi_nets_count++] = s.wifi_scan_all[i];
+    }
+
+    const int rows = linked ? 2 : 1;
+    kit_group(page, Y0, rows);
+    switch_row(page, Y0, "Wi-Fi", &s.wifi, OS_SETTING_WIFI);
+    kit_switch_set(&s.wifi, on, Y0);
+    if (linked) {
+        wifi_current_row(page, ROW(1), &st);
+    }
+    const int y = Y0 + rows * KIT_ROW_H;
+    if (unavailable) {
+        kit_footer(page, y, "Wi-Fi недоступен на этом устройстве", NULL);
+        return;
+    }
+    if (!on) {
+        kit_footer(page, y, "Список сетей и подключение", "появятся вместе со связью.");
+        return;
+    }
+
+    const int cap_y = y + KIT_SECTION_GAP;
+    search_caption(page, cap_y, "СЕТИ", s.wifi_scanning);
+    const int list_rows = s.wifi_nets_count ? (int)s.wifi_nets_count : (s.wifi_scanning ? 0 : 1);
+    if (list_rows) {
+        kit_group(page, cap_y, list_rows);
+    }
+    for (size_t i = 0; i < s.wifi_nets_count; i++) {
+        wifi_net_row(page, cap_y + (int)i * KIT_ROW_H, i);
+    }
+    if (!s.wifi_nets_count && !s.wifi_scanning) {
+        empty_row(page, cap_y, "Нет сетей");
+    }
+    if (s.wifi_failed && st.state == OS_WIFI_FAILED && s.wifi_error_ssid[0]) {
+        char raw[TEXT_MAX], line[TEXT_MAX];
+        snprintf(raw, sizeof(raw), "Не удалось подключиться к «%s».", s.wifi_error_ssid);
+        fit_text(line, sizeof(line), raw, OS_FONT_CAPTION, 400);
+        kit_footer(page, cap_y + list_rows * KIT_ROW_H, line, "Проверьте пароль.");
+    }
+}
 
 static void wifi_closed(void)
 {
     s.wifi = (kit_switch_t){ 0 };
+    s.wifi_page = s.wifi_body = NULL;
+    s.wifi_scanning = false;
+    s.wifi_failed = false;
+    s.wifi_nets_count = 0;
+}
+
+static void wifi_start_scan(void)
+{
+    s.wifi_scanning = true;
+    s.wifi_scan_ticks = 0;
+    s.wifi_scan_in = WIFI_SCAN_EVERY_S;
+    os_wifi_scan();
 }
 
 static void open_wifi(os_node_t *node, void *ctx)
@@ -121,15 +538,103 @@ static void open_wifi(os_node_t *node, void *ctx)
     (void)node;
     (void)ctx;
     os_node_t *page = kit_nav_push(&s.nav, "Wi-Fi", wifi_closed);
-    kit_group(page, Y0, 1);
-    switch_row(page, Y0, "Wi-Fi", &s.wifi, OS_SETTING_WIFI);
-    kit_footer(page, ROW(1), "Список сетей и подключение", "появятся вместе со связью.");
+    if (!page) {
+        return;
+    }
+    s.wifi_page = page;
+    s.wifi_scanning = false;
+    s.wifi_failed = false;
+    s.wifi_scan_in = WIFI_SCAN_EVERY_S;
+    s.wifi_nets_count = 0;
+    if (os_setting_get(OS_SETTING_WIFI, 0)) {
+        wifi_start_scan();
+    }
+    wifi_rebuild();
     refresh();
+}
+
+/* ---- Bluetooth ---- */
+
+static void bt_rebuild(void);
+
+static void bt_dev_row(os_node_t *page, int y, const os_bt_device_t *dev)
+{
+    char value[32], name[TEXT_MAX];
+    snprintf(value, sizeof(value), "%d дБм", dev->rssi);
+    const int x = KIT_MARGIN + KIT_INSET, right = OS_SCREEN_W - KIT_MARGIN - KIT_INSET;
+    fit_text(name, sizeof(name), dev->name[0] ? dev->name : "Без имени", OS_FONT_BODY,
+             right - os_text_width(OS_FONT_BODY, value) - OS_SPACE_S - x);
+    const int ty = KIT_CENTER(OS_FONT_BODY, y, KIT_ROW_H);
+    os_node_text(page, x, ty, OS_FONT_BODY, OS_ALIGN_LEFT, KIT_TEXT, name);
+    os_node_text(page, right, ty, OS_FONT_BODY, OS_ALIGN_RIGHT, KIT_SECONDARY, value);
+}
+
+static void bt_rescan_tap(os_node_t *node, void *ctx)
+{
+    (void)node;
+    (void)ctx;
+    if (s.bt_scanning || !os_setting_get(OS_SETTING_BT, 0)) {
+        return;
+    }
+    s.bt_scanning = true;
+    s.bt_scan_ticks = 0;
+    os_bt_scan(BT_SCAN_S);
+    bt_rebuild();
+}
+
+/* Rebuild the whole Bluetooth page body: address, the last scan and the scan controls */
+static void bt_rebuild(void)
+{
+    if (!s.bt_page) {
+        return;
+    }
+    if (s.bt_body) {
+        os_node_destroy(s.bt_body);
+        s.bt_body = NULL;
+    }
+    os_node_t *page = s.bt_body = os_node_group(s.bt_page, 0, 0);
+    const bool on = os_setting_get(OS_SETTING_BT, 0);
+    kit_group(page, Y0, 2);
+    switch_row(page, Y0, "Bluetooth", &s.bt, OS_SETTING_BT);
+    kit_switch_set(&s.bt, on, Y0);
+    char addr[18];
+    os_bt_get_address(addr);
+    s.bt_addr_value = kit_value_row(page, ROW(1), "Адрес", addr[0] ? addr : "—");
+    const int y = Y0 + 2 * KIT_ROW_H;
+    if (!on) {
+        kit_footer(page, y, "Включите, чтобы искать", "устройства поблизости.");
+        return;
+    }
+    if (s.bt_unavailable) {
+        kit_footer(page, y, "Bluetooth недоступен", NULL);
+        return;
+    }
+
+    s.bt_dev_count = os_bt_scan_results(s.bt_devs, BT_DEV_MAX);
+    const int cap_y = y + KIT_SECTION_GAP;
+    search_caption(page, cap_y, "УСТРОЙСТВА ПОБЛИЗОСТИ", s.bt_scanning);
+    const int dev_rows = s.bt_dev_count ? (int)s.bt_dev_count : (s.bt_scanning ? 0 : 1);
+    kit_group(page, cap_y, dev_rows + 1);
+    for (size_t i = 0; i < s.bt_dev_count; i++) {
+        bt_dev_row(page, cap_y + (int)i * KIT_ROW_H, &s.bt_devs[i]);
+    }
+    if (!s.bt_dev_count && !s.bt_scanning) {
+        empty_row(page, cap_y, "Нет устройств");
+    }
+    const int rescan_y = cap_y + dev_rows * KIT_ROW_H;
+    os_node_t *row = os_node_rect(page, KIT_MARGIN, rescan_y, OS_SCREEN_W - 2 * KIT_MARGIN, KIT_ROW_H, 0, KIT_GROUP);
+    os_node_set_opacity(row, 0);
+    os_node_on_tap(row, bt_rescan_tap, NULL);
+    os_node_text(page, OS_SCREEN_W / 2, KIT_CENTER(OS_FONT_BODY, rescan_y, KIT_ROW_H), OS_FONT_BODY,
+                 OS_ALIGN_CENTER, s.bt_scanning ? KIT_SECONDARY : KIT_ACCENT, "Искать снова");
 }
 
 static void bt_closed(void)
 {
     s.bt = (kit_switch_t){ 0 };
+    s.bt_page = s.bt_body = s.bt_addr_value = NULL;
+    s.bt_scanning = false;
+    s.bt_unavailable = false;
 }
 
 static void open_bt(os_node_t *node, void *ctx)
@@ -137,9 +642,18 @@ static void open_bt(os_node_t *node, void *ctx)
     (void)node;
     (void)ctx;
     os_node_t *page = kit_nav_push(&s.nav, "Bluetooth", bt_closed);
-    kit_group(page, Y0, 1);
-    switch_row(page, Y0, "Bluetooth", &s.bt, OS_SETTING_BT);
-    kit_footer(page, ROW(1), "Устройство видно другим как Kvadra.", NULL);
+    if (!page) {
+        return;
+    }
+    s.bt_page = page;
+    s.bt_ticks = 0;
+    s.bt_scan_ticks = 0;
+    s.bt_unavailable = false;
+    s.bt_scanning = os_setting_get(OS_SETTING_BT, 0);
+    if (s.bt_scanning) {
+        os_bt_scan(BT_SCAN_S);
+    }
+    bt_rebuild();
     refresh();
 }
 
@@ -232,6 +746,46 @@ static void open_about(os_node_t *node, void *ctx)
     }
 }
 
+static void system_closed(void)
+{
+    memset(s.sys_values, 0, sizeof(s.sys_values));
+    s.sys_ram_caption = s.sys_psram_caption = NULL;
+    s.sys_ram_chart = s.sys_psram_chart = NULL;
+}
+
+static void open_system(os_node_t *node, void *ctx)
+{
+    (void)node;
+    (void)ctx;
+    static const char *const labels[SYS_LINES] = { "Кадры/с", "RAM своб.", "PSRAM своб.", "Хранилище", "Батарея",
+                                                   "Прошивка", "Работает" };
+    os_node_t *page = kit_nav_push(&s.nav, "Система", system_closed);
+    if (!page) {
+        return;
+    }
+    const int perf_y = KIT_CONTENT_Y;
+    kit_caption(page, perf_y, "ПРОИЗВОДИТЕЛЬНОСТЬ");
+    kit_group(page, perf_y, SYS_PERF_ROWS);
+    for (int i = 0; i < SYS_PERF_ROWS; i++) {
+        s.sys_values[i] = kit_value_row(page, perf_y + i * KIT_ROW_H, labels[i], "");
+    }
+    const int dev_y = perf_y + SYS_PERF_ROWS * KIT_ROW_H + KIT_SECTION_GAP;
+    kit_caption(page, dev_y, "УСТРОЙСТВО");
+    kit_group(page, dev_y, SYS_DEV_ROWS);
+    for (int i = 0; i < SYS_DEV_ROWS; i++) {
+        s.sys_values[SYS_PERF_ROWS + i] = kit_value_row(page, dev_y + i * KIT_ROW_H, labels[SYS_PERF_ROWS + i], "");
+    }
+    const int mem_y = dev_y + SYS_DEV_ROWS * KIT_ROW_H + KIT_SECTION_GAP;
+    kit_caption(page, mem_y, "ПАМЯТЬ");
+    /* Used memory on the full scale (0 .. heap size, KB): the heights read as "how full" */
+    os_status_t st;
+    os_get_status(&st);
+    s.sys_ram_chart = chart_card(page, mem_y, &s.sys_ram_caption, "", 0, (int)(st.total_internal / 1024), KIT_ACCENT);
+    s.sys_psram_chart = chart_card(page, mem_y + CHART_CARD_H + CHART_GAP_Y, &s.sys_psram_caption, "",
+                                   0, (int)(st.total_psram / 1024), KIT_GREEN);
+    refresh_system();
+}
+
 static void create(os_node_t *root)
 {
     os_node_t *page = kit_nav_root(&s.nav, root, "Настройки");
@@ -245,8 +799,9 @@ static void create(os_node_t *root)
     kit_nav_row(page, y2, OS_ICON_ROW_DISPLAY, PLAQUE_INDIGO, "Экран", "", open_display, NULL);
     kit_nav_row(page, y2 + KIT_ROW_H, OS_ICON_ROW_SOUND, PLAQUE_RED, "Звук", "", open_sound, NULL);
     const int y3 = y2 + 2 * KIT_ROW_H + OS_SPACE_L;
-    kit_group(page, y3, 1);
-    kit_nav_row(page, y3, OS_ICON_ROW_INFO, PLAQUE_GREY, "Об устройстве", "", open_about, NULL);
+    kit_group(page, y3, 2);
+    kit_nav_row(page, y3, OS_ICON_ROW_INFO, PLAQUE_INDIGO, "Система", "", open_system, NULL);
+    kit_nav_row(page, y3 + KIT_ROW_H, OS_ICON_ROW_INFO, PLAQUE_GREY, "Об устройстве", "", open_about, NULL);
     refresh();
 }
 
@@ -255,10 +810,117 @@ static void destroy(void)
     memset(&s, 0, sizeof(s));
 }
 
+/* Once per second while the Wi-Fi screen is open: the 10 s scan cadence and scan timeout */
+static void wifi_tick(void)
+{
+    if (!s.wifi_page) {
+        return;
+    }
+    if (s.wifi_scanning && ++s.wifi_scan_ticks > WIFI_SCAN_TIMEOUT_S) {
+        s.wifi_scanning = false;
+        wifi_rebuild();
+    }
+    os_wifi_status_t st;
+    os_wifi_get_status(&st);
+    if (!os_setting_get(OS_SETTING_WIFI, 0) || st.state == OS_WIFI_OFF) {
+        return;
+    }
+    if (!s.wifi_scanning && --s.wifi_scan_in <= 0) {
+        wifi_start_scan();
+        wifi_rebuild();
+    }
+}
+
+/* Once per second while the Bluetooth screen is open: address, availability, scan timeout */
+static void bt_tick(void)
+{
+    if (!s.bt_page) {
+        return;
+    }
+    char addr[18];
+    os_bt_get_address(addr);
+    if (s.bt_addr_value) {
+        os_node_set_text(s.bt_addr_value, addr[0] ? addr : "—");
+    }
+    const bool on = os_setting_get(OS_SETTING_BT, 0);
+    if (s.bt_ticks < 1000) {
+        s.bt_ticks++;
+    }
+    if (on && !addr[0] && !s.bt_unavailable && s.bt_ticks >= BT_WAIT_S) {
+        s.bt_unavailable = true;
+        s.bt_scanning = false;
+        bt_rebuild();
+        return;
+    }
+    if (s.bt_unavailable && addr[0]) {
+        /* The controller came up late: the screen becomes usable without reopening it */
+        s.bt_unavailable = false;
+        s.bt_scanning = true;
+        s.bt_scan_ticks = 0;
+        os_bt_scan(BT_SCAN_S);
+        bt_rebuild();
+        return;
+    }
+    if (s.bt_scanning && ++s.bt_scan_ticks > BT_SCAN_TIMEOUT_S) {
+        s.bt_scanning = false;
+        bt_rebuild();
+    }
+}
+
 static void event(const os_event_t *e)
 {
     if (e->id == OS_EVT_SETTING_CHANGED) {
         refresh();
+        if (s.wifi_page && !strcmp(e->key, OS_SETTING_WIFI)) {
+            if (e->value) {
+                wifi_start_scan();
+            } else {
+                s.wifi_scanning = false;
+                s.wifi_failed = false;
+            }
+            wifi_rebuild();
+        }
+        if (s.bt_page && !strcmp(e->key, OS_SETTING_BT)) {
+            s.bt_ticks = 0;
+            s.bt_scan_ticks = 0;
+            s.bt_unavailable = false;
+            s.bt_scanning = e->value != 0;
+            if (s.bt_scanning) {
+                os_bt_scan(BT_SCAN_S);
+            }
+            bt_rebuild();
+        }
+    } else if (e->id == OS_EVT_TIME_TICK) {
+        refresh_system();
+        wifi_tick();
+        bt_tick();
+    } else if (e->id == OS_EVT_WIFI) {
+        refresh();
+        if (s.wifi_page) {
+            os_wifi_status_t st;
+            os_wifi_get_status(&st);
+            s.wifi_failed = st.state == OS_WIFI_FAILED;
+            if (s.wifi_failed) {
+                snprintf(s.wifi_error_ssid, sizeof(s.wifi_error_ssid), "%s", st.ssid);
+            }
+            wifi_rebuild();
+        }
+        if (s.wifi_detail_values[WIFI_D_SSID]) {
+            wifi_detail_refresh();
+        }
+    } else if (e->id == OS_EVT_WIFI_SCAN_DONE) {
+        if (s.wifi_page) {
+            s.wifi_scanning = false;
+            s.wifi_scan_ticks = 0;
+            s.wifi_scan_in = WIFI_SCAN_EVERY_S;
+            wifi_rebuild();
+        }
+    } else if (e->id == OS_EVT_BT_SCAN_DONE) {
+        if (s.bt_page) {
+            s.bt_scanning = false;
+            s.bt_scan_ticks = 0;
+            bt_rebuild();
+        }
     }
 }
 

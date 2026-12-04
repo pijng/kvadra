@@ -83,6 +83,15 @@ static void publish(const cst9220_sample_t *smp, bool counted)
     portEXIT_CRITICAL(&s.mux);
 }
 
+static int16_t clamp_coord(int v);
+
+void cst9220_inject(int x, int y, bool down)
+{
+    const cst9220_sample_t smp = { .x = clamp_coord(x), .y = clamp_coord(y), .down = down,
+                                   .t_us = esp_timer_get_time() };
+    publish(&smp, false);
+}
+
 static int16_t clamp_coord(int v)
 {
     return (int16_t)(v < 0 ? 0 : v > BOARD_LCD_WIDTH - 1 ? BOARD_LCD_WIDTH - 1 : v);

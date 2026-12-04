@@ -14,6 +14,9 @@ port = sorted(glob.glob("/dev/cu.usbmodem*"))[0]
 with serial.Serial(port, 115200, timeout=0.2) as s:
     s.write((" ".join(sys.argv[1:]) + "\n").encode())
     deadline, out = time.time() + 2, b""
-    while time.time() < deadline and b"ok " not in out and b"err " not in out:
+    while time.time() < deadline and b"\nok " not in out and b"\nerr " not in out:
         out += s.read(256)
-    print(next((l for l in out.decode(errors="replace").splitlines() if l.startswith(("ok", "err"))), "no answer"))
+    # The answer: lines printed by the command up to "ok ..." / "err ...", without the log and STATS
+    lines = [l for l in out.decode(errors="replace").splitlines()
+             if l and not l.startswith(("STATS", "I (", "W (", "E (", "D (", "\x1b"))]
+    print("\n".join(lines) if lines else "no answer")

@@ -41,7 +41,7 @@ static const char *TAG = "os.shell";
 #define TOUCH_SLOP          12
 #define TAP_MAX_US          500000
 #define EDGE_ZONE           40          /* shade pull starts this close to the top edge */
-#define HOME_ZONE           28          /* home gesture starts this close to the bottom edge */
+#define HOME_ZONE           40          /* home gesture starts this close to the bottom edge (the bar plus margin) */
 #define BACK_EDGE           20          /* back swipe starts this close to the left edge */
 #define BACK_DISTANCE       80
 #define FLING_PX_S          400.0f
@@ -51,14 +51,18 @@ static const char *TAG = "os.shell";
 #define CLOSE_FLICK_PX_S    800.0f
 #define VELOCITY_WINDOW_US  80000
 
+/* Home indicator motion: it follows the finger up a little (rubber band), for responsiveness */
+#define HOME_BAR_FOLLOW     0.35f       /* share of the pull the bar moves up */
+#define HOME_BAR_PULL_MAX   (2.5f * HOME_BAR_H)     /* upward offset cap: 2.5 bar heights */
+
 /* Status bar: everything centred on BAR_CY */
 #define BAR_CY              26
 #define BAR_MARGIN          26
 #define BAR_GAP             8
-#define BAT_FILL_X          3           /* level area inside OS_ICON_BATTERY */
+#define BAT_FILL_X          3           /* level area inside OS_ICON_BATTERY (2.5 px inset) */
 #define BAT_FILL_Y          3
-#define BAT_FILL_W          24
-#define BAT_FILL_H          8
+#define BAT_FILL_W          32
+#define BAT_FILL_H          12
 
 /* Control Center (the shade): full screen glass, modules on a 96 px grid with 16 px gaps */
 #define SHADE_H             H
@@ -84,7 +88,7 @@ static const char *TAG = "os.shell";
 
 typedef enum {
     STROKE_NONE, STROKE_SHADE, STROKE_BELOW_SHADE, STROKE_BACK, STROKE_HOME, STROKE_SWITCHER, STROKE_APP,
-    STROKE_PAGER, STROKE_SLIDER, STROKE_SCROLL, STROKE_LOCK, STROKE_MENU, STROKE_WAKE,
+    STROKE_PAGER, STROKE_SLIDER, STROKE_SCROLL, STROKE_LOCK, STROKE_MENU, STROKE_WAKE, STROKE_KEYBOARD,
 } stroke_kind_t;
 
 typedef struct {
@@ -114,6 +118,7 @@ static struct {
     bool services_ready;        /* set by os_start once storage, wallpaper... are up */
     bool built;                 /* shell_build() done */
     os_node_t *app_layer, *home_root, *wallpaper;
+    os_node_t *text_layer;      /* the text input sheet: over the apps, under the lock screen */
     inst_t run[MAX_RUNNING];
     int nrun;
     inst_t *fg;                 /* NULL: home screen */
@@ -122,7 +127,12 @@ static struct {
     bool pending_home;
 
     /* status bar */
-    os_node_t *bar, *time, *wifi, *bt, *mic_off, *pct, *batt, *fill, *bolt;
+    os_node_t *bar, *time, *wifi, *wifi2, *wifi1, *bt, *mic_off, *pct, *batt, *fill, *bolt;
+    float wifi_t;               /* rssi refresh timer, seconds */
+
+    /* home indicator: springs from the finger offset / width back to rest after a pull */
+    os_node_t *home_bar;
+    spring_t hb_y;              /* vertical offset from rest, negative is up */
 
     /* shade */
     os_node_t *scrim, *shade, *bright, *volume;
@@ -542,8 +552,12 @@ static void bar_layout(void)
     int percent;
     bool charging;
     power_get(&percent, &charging);
-    const bool wifi = os_setting_get(OS_SETTING_WIFI, 0), bt = os_setting_get(OS_SETTING_BT, 0);
+    const bool bt = os_setting_get(OS_SETTING_BT, 0);
     const bool mic_off = !os_setting_get(OS_SETTING_MIC, 1);
+    os_wifi_status_t ws;
+    os_wifi_get_status(&ws);
+    const bool wifi_on = ws.state == OS_WIFI_CONNECTED;
+    const int bars = wifi_on ? os_wifi_bars(ws.rssi) : 0;
     int iw, ih;
 
     os_icon_size(OS_ICON_BATTERY, &iw, &ih);
@@ -552,6 +566,7 @@ static void bar_layout(void)
     const int level = percent < 0 ? 0 : (BAT_FILL_W * percent + 50) / 100;
     os_node_set_pos(s.fill, x + BAT_FILL_X, BAR_CY - ih / 2 + BAT_FILL_Y);
     os_node_set_size(s.fill, level, BAT_FILL_H);
+    /* iOS colours: green while charging, red at <= 20%, white otherwise */
     os_node_set_color(s.fill, charging ? PX_BAT_CHARGE : percent >= 0 && percent <= 20 ? PX_BAT_LOW : PX_WHITE);
     os_node_set_visible(s.fill, level > 0);
     x -= 6;
@@ -570,7 +585,10 @@ static void bar_layout(void)
         os_node_t *node;
         os_icon_t icon;
         bool show;
-    } items[] = { { s.bt, OS_ICON_STATUS_BT, bt }, { s.wifi, OS_ICON_STATUS_WIFI, wifi },
+    } items[] = { { s.bt, OS_ICON_STATUS_BT, bt },
+                  { s.wifi, OS_ICON_STATUS_WIFI, wifi_on && bars >= 3 },
+                  { s.wifi2, OS_ICON_WIFI_2, wifi_on && bars == 2 },
+                  { s.wifi1, OS_ICON_WIFI_1, wifi_on && bars <= 1 },
                   { s.mic_off, OS_ICON_STATUS_MIC_OFF, mic_off } };
     for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
         os_node_set_visible(items[i].node, items[i].show);
@@ -588,12 +606,14 @@ static void bar_create(os_node_t *parent)
     s.time = os_node_text(s.bar, BAR_MARGIN, BAR_CY - os_font_height(OS_FONT_STATUS) / 2, OS_FONT_STATUS,
                           OS_ALIGN_LEFT, PX_WHITE, "");
     s.wifi = os_node_icon(s.bar, 0, 0, OS_ICON_STATUS_WIFI, PX_WHITE);
+    s.wifi2 = os_node_icon(s.bar, 0, 0, OS_ICON_WIFI_2, PX_WHITE);
+    s.wifi1 = os_node_icon(s.bar, 0, 0, OS_ICON_WIFI_1, PX_WHITE);
     s.bt = os_node_icon(s.bar, 0, 0, OS_ICON_STATUS_BT, PX_WHITE);
     s.mic_off = os_node_icon(s.bar, 0, 0, OS_ICON_STATUS_MIC_OFF, OS_COLOR_ORANGE);
     s.bolt = os_node_icon(s.bar, 0, 0, OS_ICON_BOLT, PX_WHITE);
     s.pct = os_node_text(s.bar, 0, 0, OS_FONT_STATUS, OS_ALIGN_RIGHT, PX_WHITE, "");
     s.batt = os_node_icon(s.bar, 0, 0, OS_ICON_BATTERY, PX_WHITE);
-    s.fill = os_node_rect(s.bar, 0, 0, 0, BAT_FILL_H, 2, PX_WHITE);
+    s.fill = os_node_rect(s.bar, 0, 0, 0, BAT_FILL_H, 3, PX_WHITE);
     bar_time();
     bar_layout();
 }
@@ -748,6 +768,7 @@ static void card_close_finish(void);
 void shell_on_lock(void)
 {
     tr_finish();
+    keyboard_cancel_now();
     s.open = (spring_t){ 0 };
     if (s.sw_shown) {
         switcher_hide_now();
@@ -863,6 +884,22 @@ static void sw_create(os_node_t *parent)
     s.card_closing_gap_from = MAX_RUNNING;
 }
 
+/* ---- home indicator ---- */
+
+/* The bar follows the pull: up to HOME_BAR_PULL_MAX px up */
+static void home_bar_pull(int up)
+{
+    s.hb_y.x = s.hb_y.target = -fminf((float)up * HOME_BAR_FOLLOW, HOME_BAR_PULL_MAX);
+}
+
+/* Spring the bar back to rest after any release and place it */
+static void home_bar_step(float dt)
+{
+    spring_step(&s.hb_y, dt);
+    os_node_set_pos(s.home_bar, HOME_BAR_X(HOME_BAR_W), HOME_BAR_Y + (int)lroundf(s.hb_y.x));
+    os_node_set_visible(s.home_bar, !keyboard_open());     /* the sheet covers it */
+}
+
 /* ---- touch ---- */
 
 /* Finger velocity (px/s) over the last VELOCITY_WINDOW_US of the stroke ending at hist[last] */
@@ -912,6 +949,9 @@ static void stroke_start(const cst9220_sample_t *p)
     } else if (lock_menu_open()) {
         s.stroke = STROKE_MENU;
         lock_menu_touch(p->x, p->y);
+    } else if (keyboard_open()) {
+        s.stroke = STROKE_KEYBOARD;     /* the sheet takes every touch: no edges, no home bar */
+        keyboard_down(p->x, p->y);
     } else if (s.open.x >= 1.0f) {
         /* Open Control Center: its sliders follow the finger at once, anything else on it drags
          * the shade (a tap on empty glass closes it, see stroke_end) */
@@ -943,6 +983,9 @@ static void stroke_move(const cst9220_sample_t *p)
     }
     if (s.stroke == STROKE_MENU) {
         lock_menu_drag(dx);     /* the knob follows from the first pixel */
+    }
+    if (s.stroke == STROKE_KEYBOARD) {
+        keyboard_move(p->x, p->y);   /* highlights follow the finger from the first pixel */
     }
     if (!s.moved) {
         if (abs(dx) <= TOUCH_SLOP && abs(dy) <= TOUCH_SLOP) {
@@ -1007,20 +1050,23 @@ static void stroke_move(const cst9220_sample_t *p)
         /* Counted from where the slop ended, so the content does not jump */
         scroll_drag(dy > 0 ? dy - TOUCH_SLOP : dy + TOUCH_SLOP);
         break;
-    case STROKE_HOME:
+    case STROKE_HOME: {
+        const float up = dy < 0 ? (float)-dy : 0;
+        if (s.pulling || s.tr_kind == TR_LIVE) {
+            home_bar_pull((int)up);     /* follows the finger with the app picture */
+        }
         if (s.pulling) {
-            const float up = dy < 0 ? (float)-dy : 0;
             s.sw_p.x = TR_ONE * fminf(1.0f, up / 260.0f);
             s.sw_p.v = 0;
         }
         if (s.tr_kind == TR_LIVE) {
             /* Shrinks as it goes up (to ~40%), stays under the finger */
-            const float up = dy < 0 ? (float)-dy : 0;
             const float w = W * (1.0f - 0.6f * fminf(1.0f, up / 320.0f));
             const float cy = fminf(H / 2.0f, (float)p->y - w * 0.42f);
             tr_place((trect_t){ W / 2.0f + dx * 0.7f, cy, w });
         }
         break;
+    }
     case STROKE_SWITCHER:
         if (s.axis == 1) {
             const float max = s.ncards ? (float)(s.ncards - 1) * CARD_STEP : 0;
@@ -1050,6 +1096,9 @@ static void stroke_end(const cst9220_sample_t *hist, int i)
         if (tap) {
             lock_tap_wake();
         }
+        break;
+    case STROKE_KEYBOARD:
+        keyboard_up(p->x, p->y);
         break;
     case STROKE_MENU:
         lock_menu_release(tap, s.x0, s.y0);
@@ -1107,6 +1156,7 @@ static void stroke_end(const cst9220_sample_t *hist, int i)
         slider_release(!s.moved, s.x0);
         break;
     case STROKE_HOME:
+        s.hb_y.target = 0;              /* any outcome: the bar springs back to rest */
         if (s.sw_open) {
             if (up > HOME_DISTANCE / 2) {
                 switcher_close();
@@ -1200,9 +1250,11 @@ static void events_update(void)
     while (bus_receive(&e)) {
         if (e.id == OS_EVT_SETTING_CHANGED) {
             if (!strcmp(e.key, OS_SETTING_WIFI)) {
+                wifi_set_enabled(e.value != 0);
                 cc_button_update(&s.wifi_btn, e.value);
                 bar_layout();
             } else if (!strcmp(e.key, OS_SETTING_BT)) {
+                bt_set_enabled(e.value != 0);
                 cc_button_update(&s.bt_btn, e.value);
                 bar_layout();
             } else if (!strcmp(e.key, OS_SETTING_MIC)) {
@@ -1217,6 +1269,8 @@ static void events_update(void)
                 os_slider_set(s.volume, e.value);
             }
         } else if (e.id == OS_EVT_BATTERY) {
+            bar_layout();
+        } else if (e.id == OS_EVT_WIFI) {
             bar_layout();
         } else if (e.id == OS_EVT_TIME_TICK) {
             bar_time();
@@ -1317,6 +1371,14 @@ void shell_frame(float dt)
     scroll_step(dt);
     tr_step(dt);
     switcher_step(dt);
+    keyboard_frame(dt);
+    home_bar_step(dt);
+    /* The status bar follows the signal strength; OS_EVT_WIFI covers state changes */
+    s.wifi_t += dt;
+    if (s.wifi_t >= 5.0f) {
+        s.wifi_t = 0;
+        bar_layout();
+    }
     lock_frame(dt);
     /* The lock screen has its own big clock: the status bar time gives way to it */
     os_node_set_opacity(s.time, (uint8_t)lroundf(255.0f * (1.0f - lock_cover_amount())));
@@ -1346,6 +1408,8 @@ void os_get_status(os_status_t *out)
     out->fps = frame_fps();
     out->frames_drawn = frame_drawn();
     out->free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    out->total_internal = heap_caps_get_total_size(MALLOC_CAP_INTERNAL);
+    out->total_psram = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
     out->free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
     storage_usage(&out->storage_total, &out->storage_free);
     out->firmware_version = esp_app_get_description()->version;
@@ -1373,11 +1437,14 @@ static void shell_build(void)
     pager_set_owner(NULL);
     slider_set_owner(NULL);
     scroll_set_owner(NULL);
-    os_node_rect(base, (W - 140) / 2, H - 11, 140, 5, 3, PX_WHITE);    /* home indicator */
+    s.home_bar = os_node_rect(base, HOME_BAR_X(HOME_BAR_W), HOME_BAR_Y, HOME_BAR_W, HOME_BAR_H, HOME_BAR_R, PX_WHITE);
+    s.hb_y = (spring_t){ 0 };
     sw_create(base);
     s.tr_node = scene_image(base, 0, 0, W, H, W, H, s.full);
     os_node_set_visible(s.tr_node, false);
     s.tr_card = -1;
+    /* The text input sheet sits over the apps and the switcher, under the lock screen */
+    s.text_layer = os_node_group(base, 0, 0);
     lock_create_screen(base);
     shade_create(base);
     bar_create(base);   /* the status bar stays visible on the lock screen and Control Center */
@@ -1385,6 +1452,11 @@ static void shell_build(void)
     s.built = true;
     ESP_LOGI(TAG, OS_NAME " %s started: %u apps, home %s, API v%d", esp_app_get_description()->version,
              (unsigned)s.napps, s.home->id, OS_API_VERSION);
+}
+
+os_node_t *shell_text_layer(void)
+{
+    return s.text_layer;
 }
 
 esp_err_t os_start(const os_config_t *config)
@@ -1419,6 +1491,8 @@ esp_err_t os_start(const os_config_t *config)
     console_start();
     ESP_RETURN_ON_ERROR(wallpaper_init(), TAG, "wallpaper");
     power_start();
+    wifi_start();
+    bt_start();
     s.full = heap_caps_malloc((size_t)W * H * 2, MALLOC_CAP_SPIRAM);
     ESP_RETURN_ON_FALSE(s.full, ESP_ERR_NO_MEM, TAG, "transition picture");
     __atomic_store_n(&s.services_ready, true, __ATOMIC_RELEASE);

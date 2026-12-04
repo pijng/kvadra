@@ -1,0 +1,83 @@
+---
+name: board-verify
+description: Verify firmware on the real AMOLED-2.16 board — flash the app, drive the UI with the service console (tap/swipe/shot), read STATS and heap over serial, and know which claims only the board can settle (radio, panel timing, brightness, power). Use after emulator checks pass and whenever a claim is about real hardware.
+---
+
+# Verify on the real board
+
+The board is connected at `/dev/cu.usbmodem*` (usually `/dev/cu.usbmodem21401`). Host Python
+with pyserial + PIL: `emulator/.venv/bin/python`. `tools/console.py` and `tools/shot.py` take
+the first matching port.
+
+## Build and flash
+
+```bash
+tools/build_firmware.sh
+# success = last line "Wrote .../firmware/build/flash_image.bin (16777216 bytes)"
+source ~/esp/esp-idf/export.sh
+cd firmware/build && python -m esptool --chip esp32s3 --port /dev/cu.usbmodem21401 -b 921600 \
+    write_flash 0x30000 amoled216.bin        # app only, keeps NVS + /storage, ~25 s incl. boot
+```
+
+- If the `Wrote .../flash_image.bin` line is missing the build FAILED — do not flash, even if
+  later steps ran. `fatal: No names found` is harmless.
+- Full image (`0x0 firmware/build/flash_image.bin`) only when the partition table or first-boot
+  contents change; it erases NVS and /storage.
+- After editing `firmware/sdkconfig.defaults`: `rm firmware/sdkconfig` then build.
+
+## Console commands (`tools/console.py <cmd>`, answer ends `ok …` / `err …`)
+
+| Command | Does |
+|---|---|
+| `time <unix>`, `tz <minutes>` | clock/RTC (UTC) and zone; `tools/set_time.py` |
+| `madctl <hex>`, `pace 0..2`, `rowns <ns>` | panel orientation, frame write pacing |
+| `pmu` | AXP2101 registers |
+| `set <key> <value>` | any system setting as the UI would; `set autolock 0` before a long tap/shot session (the board locks after 60 s and taps then hit the lock screen), restore with `set autolock 60` |
+| `mem` | internal / DMA / PSRAM: free, largest, min, total |
+| `tap x y`, `swipe x0 y0 x1 y1 [ms]` | synthetic touch through the real touch queue |
+| `shot` | screen as base64; `tools/shot.py out.png` writes a PNG (~1 s) |
+| `wifi [status\|scan\|list\|join <ssid> [pass]\|forget <ssid>]` | Wi-Fi service |
+| `bt [scan\|list]` | BLE address/scan (scan lasts 8 s) |
+
+UI loop: `tap`/`swipe` by screenshot coordinates, then
+`emulator/.venv/bin/python tools/shot.py /tmp/board.png` and read the PNG. Scans take seconds:
+poll `wifi status` / `wifi list` instead of assuming instant results.
+
+## STATS and reset
+
+115200 baud, one line per second. Fields: `fps frame_ms scanline render_ms max_frame_ms drawn
+rows missed late`, touch `touches down x y`, system `battery bright locked display menu`, shell
+state.
+Read it without the command replies:
+
+```python
+import glob, serial, time
+p = serial.Serial(sorted(glob.glob('/dev/cu.usbmodem*'))[0], 115200, timeout=0.2)
+p.dtr = False; p.rts = True; time.sleep(0.15); p.rts = False   # DTR/RTS reset pulse
+end = time.time() + 8
+while time.time() < end:
+    line = p.readline().decode(errors='replace')
+    if line.startswith('STATS'):
+        print(line.strip())
+```
+
+Reset with the DTR/RTS pulse (the board's auto-reset circuit; esptool drives the same lines) or
+power-cycle. STATS interleaves with logs — filter by prefix.
+
+## Heap and what only the board can prove
+
+- `tools/console.py mem` after boot with Wi-Fi + BLE on: internal free ~79 KB, minimum ~43 KB (BLE off: ~115 KB);
+  check `largest` can still satisfy the next DMA/band allocation. See skill `memory-budget`.
+- «Настройки → Система» shows the same trend: swipe 240 400→240 200, tap 240 334; two charts
+  («занято X из Y») update once per second.
+- Board only: Wi-Fi/BT scan, join, password, reconnect, SNTP→RTC (the emulator has no radio:
+  services log `unavailable: no radio (emulator)`, UI shows «Wi-Fi недоступен на этом устройстве»);
+  real panel timing/tears/scanline; brightness 0, AOD, sleep/wake, touch calibration; actual
+  PSRAM speed; charging and power-off.
+- The user must judge by eye: colours and dithering at 50–70 cm, true black at brightness 0,
+  motion smoothness, fonts at distance, audio. Screenshots prove pixels, not perception.
+
+Home-screen taps (same as the emulator smoke test): Settings (128, 132), Counter (352, 132).
+
+Report: which commands/gestures ran, screenshots viewed, STATS numbers, `mem` before/after, and
+what was NOT verified on the board.

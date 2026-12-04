@@ -33,8 +33,9 @@ static const char *TAG = "os.lock";
 #define UNLOCK_DISTANCE     (H / 4)
 #define UNLOCK_FLICK_PX_S   500.0f
 #define LOCK_IDLE_US        8000000     /* the lock screen goes to sleep after this */
-#define AOD_DIVISOR         3           /* AOD panel brightness = user brightness / this */
-#define AOD_MIN_BRIGHTNESS  12
+#define AOD_PERCENT         80          /* AOD panel brightness, % of the user's brightness */
+#define AOD_MIN_BRIGHTNESS  90
+#define AOD_COLOR           OS_RGB(232, 232, 232)   /* near white (exact in RGB565) */
 
 /* Lock screen layout */
 #define DATE_Y              72
@@ -129,7 +130,7 @@ void lock_create_screen(os_node_t *parent)
     L.layer = os_node_group(parent, 0, 0);
     scene_image(L.layer, 0, 0, W, H, WALLPAPER_W, WALLPAPER_H, wallpaper_dimmed());
     clock_nodes(L.layer, OS_COLOR_TEXT, OS_COLOR_TEXT, &L.date, &L.clock);
-    os_node_rect(L.layer, (W - 140) / 2, H - 11, 140, 5, 3, OS_COLOR_TEXT);   /* home indicator */
+    os_node_rect(L.layer, HOME_BAR_X(HOME_BAR_W), HOME_BAR_Y, HOME_BAR_W, HOME_BAR_H, HOME_BAR_R, OS_COLOR_TEXT);
     os_node_set_visible(L.layer, false);
     L.slide = (spring_t){ .x = -H, .target = -H };
 }
@@ -173,7 +174,7 @@ void lock_create_top(os_node_t *parent)
     L.cover = os_node_rect(parent, 0, 0, W, H, 0, OS_RGB(0, 0, 0));   /* opaque, shown only asleep */
     os_node_set_visible(L.cover, false);
     L.aod = os_node_group(parent, 0, 0);
-    clock_nodes(L.aod, OS_COLOR_SECONDARY, OS_COLOR_SECONDARY, &L.aod_date, &L.aod_clock);
+    clock_nodes(L.aod, AOD_COLOR, AOD_COLOR, &L.aod_date, &L.aod_clock);
     os_node_set_visible(L.aod, false);
     L.last_input_us = esp_timer_get_time();
     update_time(true);
@@ -439,7 +440,7 @@ void lock_frame(float dt)
     if (!(L.asleep && L.disp == DISP_OFF)) {
         int full = user_brightness();
         if (L.asleep) {
-            full = full / AOD_DIVISOR < AOD_MIN_BRIGHTNESS ? AOD_MIN_BRIGHTNESS : full / AOD_DIVISOR;
+            full = full * AOD_PERCENT / 100 < AOD_MIN_BRIGHTNESS ? AOD_MIN_BRIGHTNESS : full * AOD_PERCENT / 100;
         }
         /* Perceived brightness is roughly the square root of the level: ramp in squares */
         set_brightness((int)lroundf(full * L.level.x * L.level.x));

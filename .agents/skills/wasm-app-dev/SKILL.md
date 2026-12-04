@@ -21,17 +21,26 @@ apps/<id>/*.c        same C API as built-in apps: os.h, os_assets.h, ui_kit.h
   `tools/gen_assets.py` (skill `assets`) — tell the parent rather than doing it silently.
 - Navigation apps: `static kit_nav_t nav;` + `back_gesture` returning
   `kit_nav_gesture(&nav, phase, dx)`.
-- Persisted values: `os_setting_get/set` (keys ≤ 15 chars; the namespace is still shared with
-  the system — prefix with the app id).
+- Persisted values: `os_setting_get/set` (keys ≤ 15 chars; the namespace is shared with the
+  system — prefix with the app id).
 - libc is available (wasi-libc: `snprintf`, `memcpy`, `malloc` inside the app's memory).
 - Example: `apps/counter/main.c`.
 
 ## What the app may call
 
-Only the functions registered in `s_natives` (`firmware/components/wasm/wasm_apps.c`). Not
-available: `os_app_list`, `os_app_foreground`, `os_app_set_icon_node`, `os_get_status`,
-`os_publish`, `os_start`. Extra: `os_log(text)`. Any other import fails the build
-(`tools/build_wasm_apps.py` checks the import section).
+Only the functions registered in `s_natives` (`firmware/components/wasm/wasm_apps.c`). The full
+node/widget API is there, plus:
+
+| Available extra | Notes |
+| --- | --- |
+| `os_log(text)` | line in the system log |
+| `os_node_chart(...)`, `os_chart_push(...)` | native chart, ring kept by the system |
+| `os_text_input(title, initial, secret, done_label, cb, ctx)` | system sheet + keyboard; `text` valid only during `cb` |
+
+Not available: `os_app_list`, `os_app_foreground`, `os_app_set_icon_node`, `os_get_status`,
+`os_publish`, `os_start`. **Wi-Fi and Bluetooth are not exposed to apps yet**; do not design an
+app around them. Any other import fails the build (`tools/build_wasm_apps.py` checks the import
+section).
 
 ## Extending the API (host side)
 
