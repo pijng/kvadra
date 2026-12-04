@@ -1258,6 +1258,7 @@ static void events_update(void)
                 cc_button_update(&s.bt_btn, e.value);
                 bar_layout();
             } else if (!strcmp(e.key, OS_SETTING_MIC)) {
+                voice_set_enabled(e.value != 0);
                 cc_button_update(&s.mic_btn, e.value);
                 bar_layout();
             } else if (!strcmp(e.key, OS_SETTING_BRIGHTNESS)) {
@@ -1272,6 +1273,10 @@ static void events_update(void)
             bar_layout();
         } else if (e.id == OS_EVT_WIFI) {
             bar_layout();
+        } else if (e.id == OS_EVT_WAKE_WORD) {
+            lock_wake_open();
+            lock_activity();
+            os_app_launch("kvadra");
         } else if (e.id == OS_EVT_TIME_TICK) {
             bar_time();
         }
@@ -1493,6 +1498,7 @@ esp_err_t os_start(const os_config_t *config)
     power_start();
     wifi_start();
     bt_start();
+    voice_start();
     s.full = heap_caps_malloc((size_t)W * H * 2, MALLOC_CAP_SPIRAM);
     ESP_RETURN_ON_FALSE(s.full, ESP_ERR_NO_MEM, TAG, "transition picture");
     __atomic_store_n(&s.services_ready, true, __ATOMIC_RELEASE);

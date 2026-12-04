@@ -21,6 +21,7 @@
 
 #include "co5300.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "os_internal.h"
@@ -168,12 +169,121 @@ static void menu_create(os_node_t *parent)
     os_node_set_visible(L.menu, false);
 }
 
+/* ---- AOD sky: softly twinkling stars and an occasional falling star ---- */
+
+#define SKY_STARS           36
+#define SKY_TAIL            32          /* segments of a falling star's tail */
+#define SKY_TWINKLE_HZ      15          /* star updates per second: whole-screen redraws are costly */
+#define SKY_COMET_SPEED     300.0f      /* px/s */
+#define SKY_COMET_LIFE      1.4f        /* s */
+
+static struct {
+    os_node_t *star[SKY_STARS], *head, *tail[SKY_TAIL];
+    float phase[SKY_STARS], rate[SKY_STARS];    /* twinkle: phase in turns, turns per second */
+    uint8_t peak[SKY_STARS];                    /* brightest opacity */
+    float t_tw;                                 /* time since the last twinkle update */
+    float wait;                                 /* until the next falling star */
+    bool comet;
+    float cx, cy, vx, vy, age;
+} K;
+
+static float frand(void)
+{
+    return (float)(esp_random() & 0xFFFF) / 65535.0f;
+}
+
+static void sky_create(os_node_t *parent)
+{
+    for (int i = 0; i < SKY_STARS; i++) {
+        int x, y;
+        do {    /* keep the date and the clock clear */
+            x = 8 + (int)(frand() * (W - 16));
+            y = 8 + (int)(frand() * (H - 16));
+        } while (y > 60 && y < 250 && x > 30 && x < W - 30);
+        const int size = frand() < 0.3f ? 4 : 3;
+        K.star[i] = os_node_rect(parent, x, y, size, size, 1, OS_RGB(225, 230, 255));
+        K.phase[i] = frand();
+        K.rate[i] = 1.0f / (3.0f + 4.0f * frand());
+        K.peak[i] = (uint8_t)(110 + frand() * 145);
+        os_node_set_opacity(K.star[i], 0);
+    }
+    for (int i = 0; i < SKY_TAIL; i++) {
+        K.tail[i] = os_node_rect(parent, 0, 0, 3, 3, 1, OS_RGB(225, 230, 255));
+        os_node_set_visible(K.tail[i], false);
+    }
+    K.head = os_node_rect(parent, 0, 0, 4, 4, 2, OS_RGB(255, 255, 255));
+    os_node_set_visible(K.head, false);
+    K.wait = 2.0f;
+}
+
+static void sky_comet_show(bool on)
+{
+    os_node_set_visible(K.head, on);
+    for (int i = 0; i < SKY_TAIL; i++) {
+        os_node_set_visible(K.tail[i], on);
+    }
+}
+
+static void sky_step(float dt)
+{
+    K.t_tw += dt;
+    if (K.t_tw >= 1.0f / SKY_TWINKLE_HZ) {
+        for (int i = 0; i < SKY_STARS; i++) {
+            K.phase[i] += K.rate[i] * K.t_tw;
+            K.phase[i] -= floorf(K.phase[i]);
+            /* 0.25 .. 1 of the peak, a smooth sine */
+            const float v = 0.25f + 0.75f * (0.5f + 0.5f * sinf(K.phase[i] * 6.2831853f));
+            os_node_set_opacity(K.star[i], (uint8_t)(K.peak[i] * v));
+        }
+        K.t_tw = 0;
+    }
+
+    if (!K.comet) {
+        K.wait -= dt;
+        if (K.wait > 0) {
+            return;
+        }
+        /* From the upper part, down and to the left or right at 25..40 degrees */
+        const float dir = frand() < 0.5f ? -1.0f : 1.0f, a = 0.45f + 0.25f * frand();
+        K.cx = dir < 0 ? W * (0.45f + 0.5f * frand()) : W * (0.05f + 0.5f * frand());
+        K.cy = H * 0.35f * frand();
+        K.vx = dir * cosf(a) * SKY_COMET_SPEED;
+        K.vy = sinf(a) * SKY_COMET_SPEED;
+        K.age = 0;
+        K.comet = true;
+        sky_comet_show(true);
+    }
+    K.age += dt;
+    if (K.age >= SKY_COMET_LIFE) {
+        K.comet = false;
+        K.wait = 3.0f + 5.0f * frand();
+        sky_comet_show(false);
+        return;
+    }
+    K.cx += K.vx * dt;
+    K.cy += K.vy * dt;
+    /* Fades in fast, out over the last half */
+    const float life = K.age / SKY_COMET_LIFE;
+    const float fade = fminf(life * 8.0f, 1.0f) * (life < 0.65f ? 1.0f : 1.0f - (life - 0.65f) / 0.35f);
+    os_node_set_pos(K.head, (int)K.cx - 1, (int)K.cy - 1);
+    os_node_set_opacity(K.head, (uint8_t)(255 * fade));
+    /* The tail: segments back along the path, each fainter */
+    const float len = fminf(K.age * SKY_COMET_SPEED, 96.0f);
+    for (int i = 0; i < SKY_TAIL; i++) {
+        const float k = (float)(i + 1) / SKY_TAIL;
+        os_node_set_pos(K.tail[i], (int)(K.cx - K.vx / SKY_COMET_SPEED * len * k),
+                        (int)(K.cy - K.vy / SKY_COMET_SPEED * len * k));
+        os_node_set_opacity(K.tail[i], (uint8_t)(255 * fade * (1.0f - k * k)));
+    }
+}
+
 void lock_create_top(os_node_t *parent)
 {
     menu_create(parent);
     L.cover = os_node_rect(parent, 0, 0, W, H, 0, OS_RGB(0, 0, 0));   /* opaque, shown only asleep */
     os_node_set_visible(L.cover, false);
     L.aod = os_node_group(parent, 0, 0);
+    sky_create(L.aod);
     clock_nodes(L.aod, AOD_COLOR, AOD_COLOR, &L.aod_date, &L.aod_clock);
     os_node_set_visible(L.aod, false);
     L.last_input_us = esp_timer_get_time();
@@ -290,6 +400,16 @@ void lock_key(power_key_t key)
 void lock_tap_wake(void)
 {
     wake();
+}
+
+void lock_wake_open(void)
+{
+    /* The assistant answers like Siri: the screen wakes and the lock screen slides away (there
+     * is no passcode, so this is the same as a swipe up) */
+    wake();
+    if (L.locked) {
+        L.slide.target = -H;
+    }
 }
 
 void lock_activity(void)
@@ -444,6 +564,10 @@ void lock_frame(float dt)
         }
         /* Perceived brightness is roughly the square root of the level: ramp in squares */
         set_brightness((int)lroundf(full * L.level.x * L.level.x));
+    }
+
+    if (L.asleep && L.disp == DISP_AOD) {
+        sky_step(dt);
     }
 
     /* Lock screen */

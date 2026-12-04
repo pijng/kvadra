@@ -77,6 +77,8 @@ typedef enum {
     OS_EVT_WIFI,                /* value = os_wifi_state_t: the connection state changed */
     OS_EVT_WIFI_SCAN_DONE,      /* value = number of networks found (os_wifi_scan_results) */
     OS_EVT_BT_SCAN_DONE,        /* value = number of devices found (os_bt_scan_results) */
+    OS_EVT_WAKE_WORD,           /* «Квадра» heard: value = averaged probability 0..255, key = "kvadra".
+                                   The system opens the assistant app ("kvadra") */
 } os_event_id_t;
 
 #define OS_BATTERY_CHARGING 0x100

@@ -56,6 +56,37 @@ void wifi_set_enabled(bool on);
 void bt_start(void);
 void bt_set_enabled(bool on);
 
+/* ---- audio and wake word (audio.c, voice*.c) ---- */
+/* Microphone capture: ES7210 + I2S RX, 16 kHz mono int16. Start/stop free everything. */
+esp_err_t audio_start(void);
+void audio_stop(void);
+bool audio_running(void);
+/* Blocking read of n mono samples (10 ms = 160); false on timeout/stopped */
+bool audio_read(int16_t *out, size_t n, int timeout_ms);
+
+/* Feature frontend (voice_features.c): 16 kHz int16 -> 40 int8 features per 10 ms, exactly as in
+ * training. feed() consumes 160 samples and returns true when a new feature frame is ready. */
+esp_err_t voice_features_init(void);
+void voice_features_free(void);
+bool voice_features_feed(const int16_t *pcm160, int8_t out[40]);
+
+/* Model (voice_model.cc, C ABI): the streaming kvadra.tflite embedded in flash, arena in PSRAM.
+ * push() takes one feature frame; every 3rd frame it invokes and returns the probability 0..255
+ * (else -1). reset() clears the streaming state. */
+esp_err_t voice_model_init(void);
+void voice_model_free(void);
+void voice_model_reset(void);
+int voice_model_push(const int8_t frame[40]);
+size_t voice_model_arena_used(void);
+
+/* Wake word service (voice.c): runs while OS_SETTING_MIC is on */
+void voice_start(void);
+void voice_set_enabled(bool on);
+void voice_set_cutoff(int c255);
+void voice_set_log(bool on);
+void voice_status(char *out, size_t n);
+esp_err_t voice_replay(const char *wav_path);
+
 /* ---- wallpaper ---- */
 
 #define WALLPAPER_W (OS_SCREEN_W / 2)   /* stored at half resolution, drawn doubled */
@@ -243,6 +274,7 @@ void lock_frame(float dt);
 void lock_key(power_key_t key);
 void lock_activity(void);                      /* any touch: restarts the auto-lock timer */
 void lock_tap_wake(void);
+void lock_wake_open(void);                    /* wake word: wake up and slide the lock screen away */
 bool lock_sleeping(void);
 bool lock_menu_open(void);
 bool lock_covers(void);                        /* the lock screen is up (touches go to it) */

@@ -31,7 +31,7 @@ static void create(os_node_t *root)
     const size_t n = os_app_list(apps, MAX_ICONS);
     int count = 0;
     for (size_t i = 0; i < n; i++) {
-        if (apps[i] != &app_launcher) {
+        if (apps[i] != &app_launcher && apps[i] != &app_kvadra) {   /* the assistant opens by voice */
             apps[count++] = apps[i];
         }
     }

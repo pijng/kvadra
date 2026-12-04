@@ -1,0 +1,559 @@
+/*
+ * Wake word service: listens for «Квадра» while OS_SETTING_MIC is on.
+ *
+ * One long-lived "voice" task (core 0, prio 2, 4 KB internal stack) owns the audio capture,
+ * the feature frontend and the streaming model. The UI task only enqueues a command; the heavy
+ * work (ES7210/I2S start, AllocateTensors, inference) runs on the service task, so a mic toggle
+ * never stalls a frame. The task is created once and waits on the queue while the mic is off:
+ * its stack is the only resident cost, and a resident task/queue avoids create/delete races and
+ * keeps voice_set_enabled() a plain non-blocking queue send.
+ *
+ * Capture: audio_read() gives 160 mono int16 samples (10 ms). Each block goes to the frontend;
+ * every feature frame (10 ms) goes to the model, which invokes every third frame (30 ms) and
+ * returns a uint8 probability. Detection uses the mean of the last 5 probabilities against the
+ * cutoff from the model manifest, after a warm-up and with a cooldown.
+ *
+ * Internal buffers are deliberately tiny: the 320 B PCM block and the 40 B feature frame are
+ * static, the 5-byte probability window is static; no WAV-sized arrays live on the stack.
+ */
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "esp_err.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+
+#include "os_internal.h"
+
+#define TAG                 "os.voice"
+
+#define BLOCK_SAMPLES       160                 /* 10 ms at 16 kHz */
+#define BLOCK_BYTES         (BLOCK_SAMPLES * 2)
+#define WINDOW_SIZE         5                   /* manifest "sliding_window_size" */
+#define READ_TIMEOUT_MS     100
+
+/* wakeword/models/kvadra-v1/kvadra.json: "probability_cutoff": 0.99, and the trainer/ESPHome
+ * quantise it as int(0.99 * 255) = 252. Detection fires when the 5-probability mean reaches it. */
+#define CUTOFF_DEFAULT      252
+
+/* §1.5: ESPHome ignores the first MIN_SLICES_BEFORE_DETECTION = 100 inferences, i.e. 3 s at one
+ * inference per 30 ms. The window is still filled meanwhile. */
+#define WARMUP_INFERENCES   100
+
+/* After a detection the same 100-inference "cool-off" is needed; the service uses the shorter
+ * ~2 s asked for by the service spec: 2000 ms / 30 ms = 67 inferences. */
+#define COOLDOWN_INFERENCES 67
+
+#define QUEUE_DEPTH         4
+#define VOICE_PATH_MAX      128                 /* replay path, a queue payload */
+#define START_RETRY_US      (30 * 1000 * 1000)  /* back off after a failed start (no ES7210) */
+
+typedef enum {
+    VOICE_OFF,
+    VOICE_LISTENING,
+    VOICE_REPLAY,
+} voice_state_t;
+
+typedef enum {
+    VOICE_CMD_SET,                              /* reconcile to s_want */
+    VOICE_CMD_REPLAY,
+} voice_cmd_type_t;
+
+typedef struct {
+    voice_cmd_type_t type;
+    char path[PATH_MAX];
+} voice_cmd_t;
+
+static const char *state_name(voice_state_t state);
+static void listen_start(void);
+static void listen_stop(void);
+static void listen_block(void);
+static void replay_run(const char *path);
+static void inference_result(int p, bool replay);
+
+/* Command queue: the only way into the service task from the UI/console tasks. */
+static QueueHandle_t s_queue;
+static TaskHandle_t s_task;
+
+/* Shared with the UI/console tasks (single word reads/writes are atomic on the ESP32). */
+static volatile bool s_want;                    /* OS_SETTING_MIC (last requested state) */
+static volatile voice_state_t s_state;
+static volatile int s_cutoff = CUTOFF_DEFAULT;
+static volatile bool s_log;                     /* print p on every inference */
+static volatile bool s_abort_replay;            /* mic turned off while replaying */
+static volatile uint32_t s_inferences;
+static volatile uint32_t s_detections;
+static volatile uint32_t s_frames;
+static volatile int s_last_avg;
+static volatile size_t s_arena_used;
+static int64_t s_retry_at_us;                   /* earliest automatic start retry */
+/* Owned by the service task only; the resident internal RAM is 320 + 40 + 5 B. */
+static int16_t s_pcm[BLOCK_SAMPLES];            /* one 10 ms block, also the replay read buffer */
+static int8_t s_frame[40];                      /* one frontend frame */
+static uint8_t s_window[WINDOW_SIZE];
+static int s_window_pos;
+static int s_warmup;
+static int s_cooldown;
+static int s_fail_streak;
+static bool s_fail_logged;
+static uint32_t s_replay_base;                  /* s_frames when the current replay started */
+
+/* ---- helpers ---- */
+
+static uint16_t rd_u16(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t rd_u32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static const char *state_name(voice_state_t state)
+{
+    switch (state) {
+    case VOICE_LISTENING:
+        return "listening";
+    case VOICE_REPLAY:
+        return "replay";
+    default:
+        return "off";
+    }
+}
+
+static void reset_session(void)
+{
+    memset(s_window, 0, sizeof s_window);
+    s_window_pos = 0;
+    s_warmup = WARMUP_INFERENCES;
+    s_cooldown = 0;
+    s_fail_streak = 0;
+    s_fail_logged = false;
+}
+
+/* Probability from the model: slide the window, count warm-up/cool-off and detect. */
+static void inference_result(int p, bool replay)
+{
+    if (p < 0) {
+        return;
+    }
+    s_inferences++;
+
+    s_window[s_window_pos] = (uint8_t)p;
+    s_window_pos = (s_window_pos + 1) % WINDOW_SIZE;
+    unsigned sum = 0;
+    for (int i = 0; i < WINDOW_SIZE; i++) {
+        sum += s_window[i];
+    }
+    int avg = (int)(sum / WINDOW_SIZE);
+    s_last_avg = avg;
+
+    if (replay || s_log) {
+        ESP_LOGI(TAG, "voice p=%d avg=%d", p, avg);
+    }
+
+    if (s_warmup > 0) {
+        s_warmup--;
+        return;
+    }
+    if (s_cooldown > 0) {
+        s_cooldown--;
+        return;
+    }
+
+    int cutoff = s_cutoff;
+    if (cutoff < 0) {
+        cutoff = 0;
+    } else if (cutoff > 255) {
+        cutoff = 255;
+    }
+    if (sum >= (unsigned)cutoff * WINDOW_SIZE) {
+        s_detections++;
+        if (replay) {
+            ESP_LOGI(TAG, "voice detect frame=%u avg=%d",
+                     (unsigned)(s_frames - s_replay_base), avg);
+        } else {
+            os_event_t ev = { .id = OS_EVT_WAKE_WORD, .value = avg };
+            memcpy(ev.key, "kvadra", sizeof "kvadra");
+            os_publish(&ev);
+            ESP_LOGI(TAG, "detected avg=%d", avg);
+        }
+        s_cooldown = COOLDOWN_INFERENCES;
+        memset(s_window, 0, sizeof s_window);
+        s_window_pos = 0;
+        voice_model_reset();
+    }
+}
+
+/* ---- listening ---- */
+
+static void listen_start(void)
+{
+    esp_err_t err = audio_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "microphone: %s; service stays off", esp_err_to_name(err));
+        s_retry_at_us = esp_timer_get_time() + START_RETRY_US;
+        return;
+    }
+    err = voice_features_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "features: %s", esp_err_to_name(err));
+        voice_features_free();
+        audio_stop();
+        s_retry_at_us = esp_timer_get_time() + START_RETRY_US;
+        return;
+    }
+    err = voice_model_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "model: %s", esp_err_to_name(err));
+        voice_model_free();
+        voice_features_free();
+        audio_stop();
+        s_retry_at_us = esp_timer_get_time() + START_RETRY_US;
+        return;
+    }
+
+    s_arena_used = voice_model_arena_used();
+    reset_session();
+    s_state = VOICE_LISTENING;
+    s_retry_at_us = 0;
+    ESP_LOGI(TAG, "listening (cutoff %d, warm-up %d inferences, arena %u B)", s_cutoff,
+             WARMUP_INFERENCES, (unsigned)s_arena_used);
+}
+
+/* Reverse order of the start: model, features, capture. */
+static void listen_stop(void)
+{
+    voice_model_free();
+    voice_features_free();
+    audio_stop();
+    s_state = VOICE_OFF;
+    s_warmup = 0;
+    s_cooldown = 0;
+    memset(s_window, 0, sizeof s_window);
+    s_window_pos = 0;
+    ESP_LOGI(TAG, "stopped");
+}
+
+/* One 10 ms block: read, features, model. A failed read is logged once per streak and backed
+ * off so a missing/stopped capture does not flood the log or spin the task. */
+static void listen_block(void)
+{
+    if (!audio_read(s_pcm, BLOCK_SAMPLES, READ_TIMEOUT_MS)) {
+        if (!s_fail_logged) {
+            ESP_LOGW(TAG, "audio read failed; retrying");
+            s_fail_logged = true;
+        }
+        if (s_fail_streak < 5) {
+            s_fail_streak++;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20U << (unsigned)s_fail_streak));
+        return;
+    }
+    s_fail_logged = false;
+    s_fail_streak = 0;
+
+    if (voice_features_feed(s_pcm, s_frame)) {
+        s_frames++;
+        inference_result(voice_model_push(s_frame), false);
+    }
+}
+
+/* ---- replay ---- */
+
+/* Position f at the first PCM byte of a 16 kHz mono 16-bit WAV; false when the file is not one
+ * (or is broken). Unknown-size data chunks (0xFFFFFFFF) are accepted and read to EOF. */
+static bool wav_seek_data(FILE *f, uint32_t *data_size)
+{
+    uint8_t hdr[12];
+    if (fread(hdr, 1, sizeof hdr, f) != sizeof hdr || memcmp(hdr, "RIFF", 4) != 0 ||
+        memcmp(hdr + 8, "WAVE", 4) != 0) {
+        ESP_LOGE(TAG, "replay: not a RIFF/WAVE file");
+        return false;
+    }
+    bool have_fmt = false;
+    for (;;) {
+        uint8_t ch[8];
+        if (fread(ch, 1, sizeof ch, f) != sizeof ch) {
+            ESP_LOGE(TAG, "replay: truncated WAV");
+            return false;
+        }
+        uint32_t len = rd_u32(ch + 4);
+        if (memcmp(ch, "fmt ", 4) == 0) {
+            uint8_t fmt[16];
+            if (len < sizeof fmt || fread(fmt, 1, sizeof fmt, f) != sizeof fmt) {
+                ESP_LOGE(TAG, "replay: bad fmt chunk");
+                return false;
+            }
+            uint16_t tag = rd_u16(fmt);
+            uint16_t channels = rd_u16(fmt + 2);
+            uint32_t rate = rd_u32(fmt + 4);
+            uint16_t align = rd_u16(fmt + 12);
+            uint16_t bits = rd_u16(fmt + 14);
+            if (tag != 1 || channels != 1 || rate != 16000 || align != 2 || bits != 16) {
+                ESP_LOGE(TAG, "replay: need 16 kHz mono 16-bit PCM (tag %u, %u ch, %u Hz, %u bit)",
+                         tag, channels, (unsigned)rate, bits);
+                return false;
+            }
+            have_fmt = true;
+            long skip = (long)(len - sizeof fmt) + (long)(len & 1U);
+            if (skip != 0 && fseek(f, skip, SEEK_CUR) != 0) {
+                return false;
+            }
+        } else if (memcmp(ch, "data", 4) == 0) {
+            if (!have_fmt) {
+                ESP_LOGE(TAG, "replay: data chunk before fmt");
+                return false;
+            }
+            *data_size = len;
+            return true;
+        } else {
+            long skip = (long)len + (long)(len & 1U);
+            if (skip != 0 && fseek(f, skip, SEEK_CUR) != 0) {
+                return false;
+            }
+        }
+    }
+}
+
+/* Run a WAV through exactly the live path (frontend -> frame -> model -> window), pausing the
+ * microphone. Runs on the service task; each inference is printed. Detections are counted and
+ * printed but not published, so a replay cannot launch the assistant app. */
+static void replay_run(const char *path)
+{
+    const bool was_listening = (s_state == VOICE_LISTENING);
+    if (was_listening) {
+        audio_stop();                           /* pause capture; features/model are rebuilt */
+    }
+    voice_model_free();
+    voice_features_free();
+
+    s_state = VOICE_REPLAY;
+    s_abort_replay = false;
+
+    esp_err_t err = voice_features_init();
+    if (err == ESP_OK) {
+        err = voice_model_init();
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "replay: init failed: %s", esp_err_to_name(err));
+        voice_model_free();
+        voice_features_free();
+        s_state = VOICE_OFF;
+        if (was_listening && s_want) {
+            listen_start();
+        }
+        return;
+    }
+    s_arena_used = voice_model_arena_used();
+
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        ESP_LOGE(TAG, "replay: cannot open %s", path);
+        voice_model_free();
+        voice_features_free();
+        s_state = VOICE_OFF;
+        if (was_listening && s_want) {
+            listen_start();
+        }
+        return;
+    }
+
+    memset(s_window, 0, sizeof s_window);
+    s_window_pos = 0;
+    s_warmup = 0;                               /* a test clip is shorter than the 3 s warm-up */
+    s_cooldown = 0;
+    s_abort_replay = false;
+    s_replay_base = s_frames;
+    voice_model_reset();
+
+    uint32_t data_size = 0;
+    uint32_t left = 0;
+    bool unlimited = false;
+    uint32_t triggers = s_detections;
+    if (!wav_seek_data(f, &data_size)) {
+        fclose(f);
+        goto done;
+    }
+    unlimited = (data_size == 0xFFFFFFFFU);
+    left = data_size;
+    ESP_LOGI(TAG, "replay %s (%s)", path, unlimited ? "until EOF" : "PCM");
+
+    /* The ESP32 is little-endian, so fread() into int16_t is already WAV sample order. */
+    while (!s_abort_replay) {
+        if (!unlimited && left < BLOCK_BYTES) {
+            break;
+        }
+        if (fread(s_pcm, 1, BLOCK_BYTES, f) != BLOCK_BYTES) {
+            break;
+        }
+        if (!unlimited) {
+            left -= BLOCK_BYTES;
+        }
+        if (voice_features_feed(s_pcm, s_frame)) {
+            s_frames++;
+            inference_result(voice_model_push(s_frame), true);
+        }
+    }
+    fclose(f);
+
+    ESP_LOGI(TAG, "voice replay: frames=%u triggers=%u%s",
+             (unsigned)(s_frames - s_replay_base), (unsigned)(s_detections - triggers),
+             s_abort_replay ? " (aborted)" : "");
+
+done:
+    voice_model_free();
+    voice_features_free();
+    memset(s_window, 0, sizeof s_window);
+    s_window_pos = 0;
+    s_warmup = 0;
+    s_cooldown = 0;
+    s_state = VOICE_OFF;
+    s_abort_replay = false;
+    if (was_listening && s_want) {
+        listen_start();                         /* mic was on: resume with fresh state */
+    }
+}
+
+/* ---- task ---- */
+
+static void voice_handle(const voice_cmd_t *cmd)
+{
+    switch (cmd->type) {
+    case VOICE_CMD_SET:
+        s_retry_at_us = 0;
+        if (!s_want) {
+            if (s_state == VOICE_LISTENING) {
+                listen_stop();
+            }
+        } else if (s_state == VOICE_OFF) {
+            listen_start();
+        }
+        break;
+    case VOICE_CMD_REPLAY:
+        replay_run(cmd->path);
+        break;
+    }
+}
+
+static void voice_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        voice_cmd_t cmd;
+        if (s_state == VOICE_OFF) {
+            /* Commands wake us; while the mic is wanted but the start failed, retry slowly. */
+            if (xQueueReceive(s_queue, &cmd, pdMS_TO_TICKS(500)) == pdTRUE) {
+                voice_handle(&cmd);
+                continue;
+            }
+            if (s_state == VOICE_OFF && s_want && esp_timer_get_time() >= s_retry_at_us) {
+                listen_start();
+            }
+            continue;
+        }
+
+        while (xQueueReceive(s_queue, &cmd, 0) == pdTRUE) {
+            voice_handle(&cmd);
+        }
+        if (s_state == VOICE_LISTENING) {
+            if (!s_want) {
+                listen_stop();
+                continue;
+            }
+            listen_block();
+        }
+    }
+}
+
+/* ---- public API ---- */
+
+void voice_start(void)
+{
+    if (s_queue) {
+        return;
+    }
+    s_queue = xQueueCreate(QUEUE_DEPTH, sizeof(voice_cmd_t));
+    if (!s_queue) {
+        ESP_LOGE(TAG, "cannot create the command queue");
+        return;
+    }
+    if (xTaskCreatePinnedToCore(voice_task, "voice", 4096, NULL, 2, &s_task, 0) != pdPASS) {
+        ESP_LOGE(TAG, "cannot create the task");
+        vQueueDelete(s_queue);
+        s_queue = NULL;
+        s_task = NULL;
+        return;
+    }
+    voice_set_enabled(os_setting_get(OS_SETTING_MIC, 1) != 0);
+}
+
+/* Non-blocking: the service task owns starting/stopping the microphone and the model. */
+void voice_set_enabled(bool on)
+{
+    s_want = on;
+    if (!s_queue) {
+        return;
+    }
+    if (!on && s_state == VOICE_REPLAY) {
+        s_abort_replay = true;
+    }
+    const voice_cmd_t cmd = { .type = VOICE_CMD_SET };
+    if (xQueueSend(s_queue, &cmd, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "command queue full");
+    }
+}
+
+/* Runtime cutoff override, 0..255 (the console "voice cutoff" test knob). */
+void voice_set_cutoff(int c255)
+{
+    if (c255 < 0) {
+        c255 = 0;
+    } else if (c255 > 255) {
+        c255 = 255;
+    }
+    s_cutoff = c255;
+}
+
+/* Print every inference probability ("voice p=NNN avg=NNN"). */
+void voice_set_log(bool on)
+{
+    s_log = on;
+}
+
+void voice_status(char *out, size_t n)
+{
+    snprintf(out, n, "%s inferences=%lu detections=%lu avg=%d arena=%u cutoff=%d log=%d",
+             state_name(s_state), (unsigned long)s_inferences, (unsigned long)s_detections,
+             s_last_avg, (unsigned)(s_state == VOICE_OFF ? 0 : s_arena_used), s_cutoff,
+             s_log ? 1 : 0);
+}
+
+/* Queue a WAV replay (16 kHz mono 16-bit PCM). Returns after queueing; the log carries the
+ * per-inference probabilities, the detections and the summary line. */
+esp_err_t voice_replay(const char *wav_path)
+{
+    if (!wav_path || !wav_path[0]) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    size_t len = strlen(wav_path);
+    if (len >= VOICE_PATH_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_queue) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    voice_cmd_t cmd = { .type = VOICE_CMD_REPLAY };
+    memcpy(cmd.path, wav_path, len + 1);
+    if (xQueueSend(s_queue, &cmd, 0) != pdTRUE) {
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}

@@ -162,6 +162,34 @@ static void run(char *line)
                 return;
             }
         }
+    } else if (!strcmp(line, "voice") && (!arg || strncmp(arg, "wake", 4))) {
+        /* voice | voice log 0|1 | voice cutoff 0..255 | voice replay /storage/x.wav */
+        if (!arg) {
+            char st[160];
+            voice_status(st, sizeof(st));
+            printf("%s\n", st);
+        } else if (!strncmp(arg, "log ", 4)) {
+            voice_set_log(atoi(arg + 4) != 0);
+        } else if (!strncmp(arg, "cutoff ", 7)) {
+            voice_set_cutoff(atoi(arg + 7));
+        } else if (!strncmp(arg, "replay ", 7)) {
+            if (voice_replay(arg + 7) != ESP_OK) {
+                printf("err voice replay\n");
+                return;
+            }
+        } else {
+            printf("err usage: voice [log 0|1|cutoff N|replay PATH|wake]\n");
+            return;
+        }
+        printf("ok voice\n");
+        return;
+    } else if (!strcmp(line, "voice") && arg && !strcmp(arg, "wake")) {
+        /* As if «Квадра» was heard (also in the emulator): the assistant opens */
+        os_event_t ev = { .id = OS_EVT_WAKE_WORD, .value = 255 };
+        strncpy(ev.key, "kvadra", sizeof(ev.key) - 1);
+        os_publish(&ev);
+        printf("ok voice\n");
+        return;
     } else if (!strcmp(line, "mem")) {
         static const struct { const char *name; uint32_t caps; } kinds[] = {
             { "internal", MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT }, { "dma", MALLOC_CAP_DMA },
