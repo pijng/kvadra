@@ -34,8 +34,9 @@ python3 tools/emu_smoke.py --out /tmp/smoke 2>&1 | grep -E 'FAIL|PASS|torn|drag|
   `torn=0`, gestures and app flows via `STATS` fields, pixel colours of key widgets.
 - When UI layout changes, update coordinates in `tools/emu_smoke.py` — read the screenshot to
   get them; never guess. Prefer expectations that are robust to ±1 touch sample.
-- Home screen: Settings icon (128, 132), Counter WASM icon (352, 132). «Система» lives inside
-  Settings: swipe 240 400→240 200, then tap 240 334.
+- Home screen: Settings icon (128, 132), Часы icon (352, 132); the bottom row of the 2×2 page
+  is empty (the repo ships no WASM app). «Система» lives inside Settings: swipe 240 400→240 200,
+  then tap 240 334.
 
 ## Look at the screen
 

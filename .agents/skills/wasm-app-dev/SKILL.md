@@ -10,7 +10,7 @@ Full description: `docs/WASM.md`. UI rules: `docs/GUIDELINES.md`; layout facts: 
 ## An app
 
 ```
-apps/<id>/app.json   {"name": "Счётчик", "color": [255, 149, 0], "icon": "hash"}
+apps/<id>/app.json   {"name": "Приложение", "color": [255, 149, 0], "icon": "hash"}
 apps/<id>/*.c        same C API as built-in apps: os.h, os_assets.h, ui_kit.h
 ```
 
@@ -24,7 +24,8 @@ apps/<id>/*.c        same C API as built-in apps: os.h, os_assets.h, ui_kit.h
 - Persisted values: `os_setting_get/set` (keys ≤ 15 chars; the namespace is shared with the
   system — prefix with the app id).
 - libc is available (wasi-libc: `snprintf`, `memcpy`, `malloc` inside the app's memory).
-- Example: `apps/counter/main.c`.
+- A WASM app is `apps/<id>/app.json` + sources; the repo currently ships none — the SDK (`sdk/`)
+  and `docs/WASM.md` are the reference.
 
 ## What the app may call
 

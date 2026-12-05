@@ -113,7 +113,7 @@ static void update_time(bool force)
     }
     L.minute = minute;
     char clock[8], date[48];
-    snprintf(clock, sizeof(clock), "%d:%02d", tm.tm_hour, tm.tm_min);
+    snprintf(clock, sizeof(clock), "%02d:%02d", tm.tm_hour, tm.tm_min);
     snprintf(date, sizeof(date), "%s, %d %s", WEEKDAYS[tm.tm_wday], tm.tm_mday, MONTHS[tm.tm_mon]);
     os_node_set_text(L.clock, clock);
     os_node_set_text(L.date, date);

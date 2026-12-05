@@ -106,7 +106,9 @@ the same `os.h`/`ui_kit.h` and define `const os_app_t kvadra_app`. Only function
 (`firmware/components/wasm/wasm_apps.c`) exist for them, including `os_node_chart`,
 `os_chart_push` and `os_text_input`; Wi-Fi/BT are **not** exposed yet. Adding an os.h function
 for apps means adding a native (handles, not pointers; validate everything).
-`tools/build_firmware.sh` builds them into /storage; the smoke test opens "counter".
+`tools/build_firmware.sh` builds them into /storage. The repo currently ships none — the SDK
+(`sdk/`) and `docs/WASM.md` are the reference; the smoke test checks the home screen has only the
+built-in tiles.
 
 ## Workflow
 

@@ -12,7 +12,7 @@
 ```
 /storage/apps/<id>/
     app.wasm    модуль (wasm32, WASI reactor)
-    app.json    {"name": "Счётчик", "color": [255, 149, 0], "icon": "hash"}
+    app.json    {"name": "Приложение", "color": [255, 149, 0], "icon": "hash"}
 ```
 
 - `id` — имя папки (до 31 символа), уникальное среди всех приложений.
@@ -32,6 +32,9 @@ apps/<id>/*.c
 `tools/build_firmware.sh` сначала собирает все `apps/*` (`tools/build_wasm_apps.py`: zig,
 `wasm32-wasi`, wasi-libc) в `firmware/build/storage/apps/`, а из этой папки получается образ
 раздела `/storage` в прошивке. Одно приложение: `python3 tools/build_wasm_apps.py`.
+
+В репозитории сейчас нет ни одного приложения — создайте `apps/<id>/`; `sdk/` и этот документ —
+эталон для нового.
 
 - Заголовки: `firmware/components/os/include` (`os.h`, `os_assets.h`), `firmware/components/apps`
   (`ui_kit.h`), `sdk/include` (заглушка `esp_err.h`).

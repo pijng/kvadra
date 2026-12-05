@@ -90,7 +90,8 @@ power-cycle. STATS interleaves with logs — filter by prefix.
 - The user must judge by eye: colours and dithering at 50–70 cm, true black at brightness 0,
   motion smoothness, fonts at distance, audio. Screenshots prove pixels, not perception.
 
-Home-screen taps (same as the emulator smoke test): Settings (128, 132), Counter (352, 132).
+Home-screen taps (same as the emulator smoke test): Settings (128, 132), Часы (352, 132); the
+bottom row is empty (the repo ships no WASM app).
 
 Report: which commands/gestures ran, screenshots viewed, STATS numbers, `mem` before/after, and
 what was NOT verified on the board.

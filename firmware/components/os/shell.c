@@ -563,7 +563,7 @@ static void bar_time(void)
     const time_t now = time(NULL);
     struct tm tm;
     localtime_r(&now, &tm);
-    strftime(buf, sizeof(buf), "%H:%M", &tm);
+    snprintf(buf, sizeof(buf), "%02u:%02u", (unsigned)tm.tm_hour, (unsigned)tm.tm_min);   /* iOS 24-hour: 00:39 */
     os_node_set_text(s.time, buf);
 }
 

@@ -12,7 +12,7 @@ Checks:
   - a scripted swipe reaches the firmware as touch reports with display coordinates;
   - the quick settings shade: opens by a pull from the top edge, tiles toggle on tap, closes by
     swipe up, by tap below it, and springs back after a short slow pull;
-  - home screen pages: swiped sideways;
+  - home screen pages: swiped sideways; only the built-in tiles are there (empty slots stay empty);
   - apps: an icon opens Settings, Settings changes brightness and switches, the Система row
     opens the system screen with memory charts, the shade works over an app and the app follows
     changes made there; home by the back button, by a swipe from the left edge and by a flick up
@@ -490,21 +490,10 @@ def main():
         expect("swipe 240 476 240 300 120", {"app": "launcher", "running": 1},
                "a flick up from the bottom goes home from Clock")
 
-        # Installed WASM app (apps/counter, from the /storage image): opens from its icon (third
-        # slot), taps reach it (+ 384,224 / − 96,224), nav push, back gesture, home
-        expect("tap 128 310", {"app": "counter"}, "the WASM app opens from its icon")
-        for _ in range(3):
-            ui_after("tap 384 224")
-        expect("tap 96 224", {"app": "counter"}, "taps reach the WASM app")
-        got = ui_after("tap 240 406")
-        path = os.path.join(args.out, "wasm_about.ppm")
-        ctl.call(f"shot {path}")
-        expect("swipe 4 240 300 240 300", {"app": "counter"}, "the back swipe pops the WASM app's screen")
-        path = os.path.join(args.out, "wasm_app.ppm")
-        ctl.call(f"shot {path}")
-        expect("swipe 4 240 300 240 300", {"app": "launcher"}, "the back swipe at its first screen goes home")
-        if "wasm: " not in open(log, errors="replace").read() or "counter: kvadra" in open(log, errors="replace").read():
-            failures.append("the WASM app was not installed or trapped (see console.log)")
+        # The home screen has only the two built-in tiles (Settings and Часы): the bottom row of
+        # the 2x2 page is empty, so taps where an installed WASM app used to sit open no app
+        expect("tap 128 310", {"app": "launcher"}, "a tap on the empty third home slot opens nothing")
+        expect("tap 352 310", {"app": "launcher"}, "a tap on the empty fourth home slot opens nothing")
 
         # Lock screen and sleep (always-on display is on by default)
         expect("key pwr", {"locked": 1, "display": "aod"}, "PWR puts the screen to sleep with the clock on")

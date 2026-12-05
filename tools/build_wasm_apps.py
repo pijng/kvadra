@@ -73,10 +73,9 @@ def wasm_imports(path):
 
 def main():
     natives = re.findall(r'NAT\("(\w+)"', open(HOST).read())
-    os.makedirs(os.path.join(OUT, "apps"), exist_ok=True)
-    shutil.rmtree(os.path.join(OUT, "apps"))
+    shutil.rmtree(os.path.join(OUT, "apps"), ignore_errors=True)
     apps_dir = os.path.join(ROOT, "apps")
-    for app in sorted(os.listdir(apps_dir)):
+    for app in sorted(os.listdir(apps_dir)) if os.path.isdir(apps_dir) else []:
         src = os.path.join(apps_dir, app)
         manifest = os.path.join(src, "app.json")
         if not os.path.isfile(manifest):
@@ -104,6 +103,7 @@ def main():
             sys.exit(f"{app}: imports the system does not provide: {', '.join(unknown)}")
         shutil.copy(manifest, out)
         print(f"{app}: {os.path.getsize(os.path.join(out, 'app.wasm'))} bytes")
+    os.makedirs(os.path.join(OUT, "apps"), exist_ok=True)
 
 
 if __name__ == "__main__":
