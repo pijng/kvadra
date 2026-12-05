@@ -650,3 +650,826 @@ CPU core 0 35–45%, первый звук 0.8–1.5 с на хорошем Wi-F
 3. Реальный запас internal RAM после TLS+AEC при включённом BLE; измерить `tools/console.py mem`.
 4. Доступность `gpt-realtime-2.1` и оплата из региона пользователя; нужен ли прокси.
 5. Стоит ли тратить 90 КБ PSRAM и 30.9 КБ internal на `FD_LOW_COST` или начать с `SR_LOW_COST` (18.8 КБ) и проверить, хватает ли для barge-in.
+
+---
+
+## 8. Бесплатный голосовой режим ChatGPT (free) с устройства
+
+**Границы раздела.** Ниже — путь через веб-сессию ChatGPT (`chatgpt.com/realtime/wm`), без
+API-ключа и оплаты за минуты, с бесплатным аккаунтом. Это не официальный Realtime API:
+endpoint недокументирован, а пользователь принял риск нарушения ToS для личного домашнего
+использования. Для продукта рекомендация §2.5 (официальный Realtime API) остаётся в силе.
+
+### 8.1 Что обещает gptlives.com и что на самом деле говорит OpenAI
+
+[gptlives.com/gpt-live-free](https://gptlives.com/gpt-live-free/) — **сторонний
+сайт-агрегатор, не OpenAI**. Он утверждает: Free Voice работает на «GPT-Live-1 mini»,
+«обычно до двух часов в день», это обычный consumer Voice на web/mobile, API-кредитов не
+даёт. Проверка по официальным источникам на 2026-12-05:
+
+| Утверждение gptlives | Что говорит OpenAI | Источник |
+|---|---|---|
+| Free = **GPT-Live-1 mini**, до **2 ч/день** | Free = «**Limited access to GPT-Live-1.1 Quip**. Limits may change». Числа 2 ч для Free в актуальной таблице нет; есть только «limited» и сноска «subject to abuse guardrails» | [OpenAI Voice FAQ](https://help.openai.com/en/articles/20001274-chatgpt-voice), раздел Usage limits |
+| Free — consumer Voice на web/mobile | Да: Voice in Chat доступен на web, iOS, Android; в web — кнопка **Start Voice** в поле ввода | [OpenAI Voice FAQ](https://help.openai.com/en/articles/20001274-chatgpt-voice), Availability / On web |
+| Full duplex | Да, но это говорит не gptlives, а OpenAI: «Live can listen and speak at the same time, so you can interrupt or continue speaking while ChatGPT is responding» | [OpenAI Voice FAQ](https://help.openai.com/en/articles/20001274-chatgpt-voice), FAQ «Can I speak while ChatGPT is talking?» |
+| Free = $0, API отдельно | Да: Free $0; `gpt-live-1` — отдельный API-продукт, Free API tier не поддерживается | [ChatGPT pricing](https://openai.com/chatgpt/pricing/), [gpt-live-1 model page](https://developers.openai.com/api/docs/models/gpt-live-1) |
+| «mini» — актуальное имя | Нет: сам gptlives пишет, что после rollout 15.10.2026 Free и Go маппятся на **GPT-Live-1.1 Quip**, «a different name and a smaller model than the mini label above», и просит «do not treat its old plan mapping as current» | [gptlives.com/gpt-live-free](https://gptlives.com/gpt-live-free/) |
+
+**Вывод о доверии.** Страница датирована 2026-09-19, ссылается на старую Voice FAQ
+(`help.openai.com/en/articles/8400625-voice-mode-faq`, сейчас редиректит на 20001274) и сама
+себе противоречит: сначала «Free Voice using GPT-Live-1 mini … up to two hours per day», потом
+«no claim that Free runs … an unverified “mini” model». Это SEO-агрегатор, а не источник
+истины; для продукта использовать только официальную таблицу лимитов. Актуальная таблица:
+Free — limited Quip; Go — 3 ч Quip; Plus — 3 ч GPT-Live-1.1; Pro $100 — 15 ч; Pro $200 —
+unlimited; Business — 3 ч плюс 1.25 кредита/мин
+([Voice FAQ](https://help.openai.com/en/articles/20001274-chatgpt-voice)).
+
+**Откуда могла взяться «2 часа».** В протоколе `usage_update` сервер отдаёт
+`session_remaining_s` и `audio_remaining_s`; в замере seneca на живом аккаунте было
+`audio ≈ 15 h`, а **cap одной сессии ≈ 2 h (7170 s)**
+([phase0.md:19](https://github.com/IchoTolotos/seneca-speaker/blob/main/docs/phase0.md#L19)).
+Это лимит длительности одного звонка, а не доказанный дневной лимит Free. LILO отдельно
+пишет «around two hours a day on a free account»
+([lilo protocol:125](https://github.com/swappcloud/lilo/blob/main/docs/chatgpt-voice-protocol.md#L125)),
+но это наблюдение проекта, не опубликованное правило OpenAI.
+
+**Какая модель реально отвечает.** Клиент её не выбирает: в `session` JSON поля
+`requested_default_model`, `model_slug`, `model_slug_advanced` пустые, `backend_reasoning_effort`
+— лишь подсказка; сервер берёт модель по плану аккаунта
+([voice_service.py:138-157](https://github.com/dyhhhhhh/chatgpt-web-voice/blob/main/app/voice_service.py#L138-L157),
+[session_json.c](https://github.com/IchoTolotos/seneca-speaker/blob/main/firmware/components/speaker_core/src/session_json.c#L20-L36)).
+На Free это GPT-Live-1.1 Quip; принудительно переключить на Plus-модель через этот endpoint
+нельзя.
+
+### 8.2 Что именно должен сделать не-браузерный клиент сегодня
+
+Ниже — последовательность, снятая с четырёх независимых реализаций: reference
+`chatgpt-web-voice`, ESP32-прошивка `seneca-speaker`, SDK `login-with-chatgpt` и протокол
+`btw-live`. Все они ходят в один и тот же `POST /realtime/wm?dcid=0`.
+
+#### Шаг 0. Аккаунт и сессия
+
+Нужен обычный бесплатный аккаунт ChatGPT, залогиненный в браузере в **поддерживаемой
+стране** (см. §8.3). API-ключ не нужен. Нужна web-сессия: cookie
+`__Secure-next-auth.session-token.0` (и `.1`, если сессия разбита на чанки) плюс стабильный
+`oai-did`/`oai-device-id`
+([seneca README:10-11](https://github.com/IchoTolotos/seneca-speaker/blob/main/firmware/README.md#L10-L11),
+[seneca relay:86](https://github.com/IchoTolotos/seneca-speaker/blob/main/relay/README.md#L86)).
+
+#### Шаг 1. Получить `accessToken`
+
+`GET https://chatgpt.com/api/auth/session` с заголовками `Cookie`, `Accept:
+application/json`, `OAI-Device-Id`, `Origin`, `Referer`, `Accept-Language`, браузерным
+`User-Agent`
+([chatgpt_auth.c:164-169](https://github.com/IchoTolotos/seneca-speaker/blob/main/firmware/main/chatgpt_auth.c#L164-L169),
+[voice.html](https://github.com/dyhhhhhh/chatgpt-web-voice/blob/main/static/voice.html)).
+Ответ — JSON с `accessToken` (JWT), `expires`, `user.email`
+([login-with-chatgpt realtime.ts:198-211](https://github.com/opencoredev/login-with-chatgpt/blob/main/packages/core/src/realtime.ts#L198-L211)).
+`expires` — срок сессии (ISO-строка), а не TTL токена; TTL `accessToken` смотреть в его
+JWT-claim `exp` (seneca парсит его без проверки подписи:
+[jwt.c:46-58](https://github.com/IchoTolotos/seneca-speaker/blob/main/firmware/components/speaker_core/src/jwt.c#L46-L58)).
+
+Важные свойства:
+
+- **Cookie ротируется на каждом вызове.** Новое значение надо сохранить до использования
+  токена; OpenAI считает старый session-token одноразовым, повторный запрос с ним даёт
+  анонимную сессию
+  ([bootstrap.go:207-212](https://github.com/aurora-develop/aurora/blob/main/internal/bootstrap/bootstrap.go#L207-L212)).
+  seneca пишет cookie в NVS A/B-слотами с CRC и восстанавливается после reboot
+  ([seneca README:10-11](https://github.com/IchoTolotos/seneca-speaker/blob/main/firmware/README.md#L10-L11)).
+- **`accessToken` — короткоживущий JWT.** Точный TTL OpenAI не публикует; seneca обновляет
+  его, когда до `exp` осталось < 24 ч, и не чаще раза в час, а для звонка требует ≥ 300 с
+  запаса ([session_fsm.c:14-17](https://github.com/IchoTolotos/seneca-speaker/blob/main/firmware/components/speaker_core/src/session_fsm.c#L14-L17)).
+  LILO называет его «short-lived JWT» и обновляет через HTTPS, используя сохранённую cookie
+  ([lilo:116](https://github.com/swappcloud/lilo/blob/main/docs/chatgpt-voice-protocol.md#L116)).
+  Практический вывод: **не вшивать токен в прошивку и не считать его долгоживущим**.
+- 200 без `accessToken`/`user.email` = сессия мертва, нужен повторный логин
+  ([seneca README](https://github.com/IchoTolotos/seneca-speaker/blob/main/firmware/components/speaker_core/README.md#L85-L90)).
+
+#### Шаг 2. Собрать SDP offer
+
+Клиент — **offerer и controlling ICE agent**; ChatGPT — answerer. Минимальный offer:
+
+- одна audio m-line: `opus/48000/2`, `sendrecv`, `rtcp-mux`;
+- application m-line: SCTP/DataChannel (`webrtc-datachannel`, `a=sctp-port:5000`);
+- `a=group:BUNDLE ...`, `bundlePolicy: max-bundle`;
+- `a=setup:active` в offer, чтобы устройство было DTLS/SCTP-клиентом и получило чётный
+  stream id 0;
+- опционально inert `sendonly` video m-line: `login-with-chatgpt` пишет, что наблюдаемый
+  handshake «expects that SDP m-line»
+  ([realtime-voice.mdx:337-340](https://github.com/opencoredev/login-with-chatgpt/blob/main/docs/content/docs/guides/realtime-voice.mdx#L337-L340)),
+  а seneca в ежедневной работе использует **audio + application без video**
+  ([seneca README:91-101](https://github.com/IchoTolotos/seneca-speaker/blob/main/firmware/README.md#L91-L101)).
+  Это расхождение наблюдений: безопасный вариант для релея — добавить inert video
+  transceiver, для экономии — проверить без него.
+
+Схема (не дословный дамп):
+
+```text
+v=0
+o=- <id> <ver> IN IP4 0.0.0.0
+s=-
+t=0 0
+a=group:BUNDLE 0 1
+a=msid-semantic: WMS
+m=audio 9 UDP/TLS/RTP/SAVPF 111
+a=mid:0
+a=sendrecv
+a=rtcp-mux
+a=ice-ufrag:<ufrag>
+a=ice-pwd:<pwd>
+a=fingerprint:sha-256 <DTLS>
+a=setup:active
+a=rtpmap:111 opus/48000/2
+a=fmtp:111 minptime=10;useinbandfec=1
+m=application 9 UDP/DTLS/SCTP webrtc-datachannel
+a=mid:1
+a=sctp-port:5000
+a=max-message-size:262144
+```
+
+Ответ сервера — `200`/`201`, `Content-Type: text/plain`, тело начинается с `v=0`; иначе
+ошибка ([voice_service.py:241-246](https://github.com/dyhhhhhh/chatgpt-web-voice/blob/main/app/voice_service.py#L241-L246)).
+В answer, по HAR-записи: `a=ice-lite`; audio mid 0 — Opus (+ PCMU/PCMA), `sendrecv`, SSRC
+cname `realtimeapi`; video mid 1 — H.264 `recvonly`; application mid 2 — SCTP; ICE host
+candidates на диапазонах Azure, порты **3478/UDP** и **443/TCP passive**
+([btw-live PROTOCOL:71-75](https://github.com/Warexpor/btw-live/blob/master/re/PROTOCOL.md#L71-L75)).
+
+#### Шаг 3. Отправить offer на `/realtime/wm`
+
+`POST https://chatgpt.com/realtime/wm?dcid=0`, `multipart/form-data`, два поля:
+
+- `sdp` — offer, CRLF, trailing newline, начинается с `v=0`;
+- `session` — JSON (пример ниже).
+
+Минимальный `session` (reference; seneca добавляет `conversation_id`, `chat_mode`,
+`backend_reasoning_effort`):
+
+```json
+{
+  "backend_reasoning_effort": "instant",
+  "language_code": "auto",
+  "requested_default_model": "",
+  "voice": "cove",
+  "voice_session_id": "<UUID>",
+  "voice_status_request_id": "<тот же UUID>",
+  "timezone_offset_min": -180,
+  "timezone": "Europe/Moscow",
+  "voice_mode": "wingman",
+  "model_slug": "",
+  "model_slug_advanced": "",
+  "client_tools": [],
+  "history_and_training_disabled": false,
+  "conversation_mode": { "kind": "primary_assistant" },
+  "enable_message_streaming": true
+}
+```
+
+Источники: [voice_service.py:138-157](https://github.com/dyhhhhhh/chatgpt-web-voice/blob/main/app/voice_service.py#L138-L157),
+[session_json.c](https://github.com/IchoTolotos/seneca-speaker/blob/main/firmware/components/speaker_core/src/session_json.c#L20-L36).
+`voice_session_id` — новая UUID на каждый звонок; `conversation_id` (если есть) переносит
+разговор в тот же чат
+([btw-live PROTOCOL:78-92](https://github.com/Warexpor/btw-live/blob/master/re/PROTOCOL.md),
+[seneca README](https://github.com/IchoTolotos/seneca-speaker/blob/main/firmware/components/speaker_core/README.md#L45-L55)).
+`client_tools` на `/wm` принимает только зарезервированные device-tool ID (`timer`,
+`stopwatch`, `precise_location`, `led`); произвольные функции отклоняются
+([realtime-voice.mdx:22-28](https://github.com/opencoredev/login-with-chatgpt/blob/main/docs/content/docs/guides/realtime-voice.mdx#L22-L28)).
+
+Заголовки, которые отправляют рабочие реализации:
+
+| Заголовок | Значение | Обязательность |
+|---|---|---|
+| `Authorization` | `Bearer <accessToken>` | **да**; без него 401 `missing_authorization` |
+| `Content-Type` | `multipart/form-data; boundary=...` | да |
+| `Accept` | `application/sdp` | желательно |
+| `OAI-Device-Id` | стабильный UUID (совпадает с `oai-did` cookie) | да |
+| `OAI-Session-Id` | UUID вкладки/звонка | да у seneca/btw; reference не шлёт |
+| `OAI-Language` | `ru-RU`/`en-US` | да |
+| `OAI-Client-Version` | git-hash сборки веб-клиента | да |
+| `OAI-Client-Build-Number` | число сборки | да |
+| `X-OpenAI-Target-Path` / `-Route` | `/realtime/wm` | да у seneca/btw |
+| `chatgpt-account-id` | id аккаунта из JWT/сессии | опционально; reference не шлёт |
+| `Origin` / `Referer` | `https://chatgpt.com` / `https://chatgpt.com/` | да |
+| `User-Agent` | браузерный | да |
+
+Сводка: [voice_service.py:160-171](https://github.com/dyhhhhhh/chatgpt-web-voice/blob/main/app/voice_service.py#L160-L171),
+[chatgpt_wm.c:87-100](https://github.com/IchoTolotos/seneca-speaker/blob/main/firmware/main/chatgpt_wm.c#L87-L100),
+[btw-live PROTOCOL:33-45](https://github.com/Warexpor/btw-live/blob/master/re/PROTOCOL.md#L33-L45).
+`chatgpt-account-id` и `OAI-Session-Id`, вероятно, не обязательны (reference работает без
+первого и с произвольным device id), но отправлять все поля безопаснее **[вывод]**.
+
+#### Шаг 4. ICE, DTLS, SCTP, звук
+
+- **ICE:** клиент controlling; в рабочем seneca — **без STUN/TURN, только host candidates,
+  UDP**; answer ICE-lite содержит публичные host candidates, и сервер узнаёт наш NAT-mapping
+  как prflx-candidate
+  ([seneca README:93-94](https://github.com/IchoTolotos/seneca-speaker/blob/main/firmware/README.md#L93-L94)).
+  Reference в браузере использует только Google STUN (`stun.l.google.com:19302`,
+  `stun4`), TURN не настраивает
+  ([voice.html:1611-1617](https://github.com/dyhhhhhh/chatgpt-web-voice/blob/main/static/voice.html#L1611-L1617)).
+  TURN не обязателен, но и не запрещён: ICE-серверы выбирает клиент, а relay-candidate просто
+  попадает в offer (см. §8.5).
+- **DTLS:** стандартный DTLS-SRTP; seneca переписывает offer в `a=setup:active`, чтобы быть
+  SCTP-клиентом и получить чётный stream 0
+  ([seneca README:95](https://github.com/IchoTolotos/seneca-speaker/blob/main/firmware/README.md#L95)).
+- **SCTP/DataChannel:** сервер использует **только stream 0**; DCEP OPEN он игнорирует, но
+  события идут уже через ~77 мс после DTLS. Отправка на нечётный stream сбрасывает
+  ассоциацию, поэтому слать только в 0. Сервер также открывает stream 2 — его надо
+  игнорировать
+  ([seneca README:96](https://github.com/IchoTolotos/seneca-speaker/blob/main/firmware/README.md#L96),
+  [seneca README:192](https://github.com/IchoTolotos/seneca-speaker/blob/main/firmware/README.md#L192)).
+- **Кодек:** в SDP `opus/48000/2` (RTP clock 48 кГц, до 2 каналов). Устройство может
+  кодировать **Opus 16 кГц mono, 24 кбит/с** — seneca так и делает; SDP всё равно говорит
+  48k/2, а входящий 48k/2 декодируется и ресемплится в 16k mono
+  ([seneca README:99](https://github.com/IchoTolotos/seneca-speaker/blob/main/firmware/README.md#L99)).
+  То есть **ресемплинг 16→48 на uplink не нужен**; ресемплинг только на downlink 48→16.
+  PCMU/PCMA в answer — fallback, браузер/устройство выбирают Opus.
+- **Задержка:** браузерный seneca-подобный путь подключается за ~4.9 с (Safari, phase0);
+  первый звук зависит от сети и сервера.
+
+#### Шаг 5. DataChannel `oai-events`
+
+Канал: negotiated, **id 0**, label `oai-events` (reference) или пустой label (HAR btw);
+важен id, не label
+([voice.html:1620](https://github.com/dyhhhhhh/chatgpt-web-voice/blob/main/static/voice.html#L1620),
+[btw-live PROTOCOL:107](https://github.com/Warexpor/btw-live/blob/master/re/PROTOCOL.md#L107)).
+Каждое сообщение — конверт:
+
+```json
+{ "type": "data_message", "data": "<JSON-строка>" }
+```
+
+Внутри:
+
+| Направление | Тип | Смысл |
+|---|---|---|
+| сервер → клиент | `state_update` | `payload.new_state`: `listening` / `speaking` / `responding` / `idle` |
+| сервер → клиент | `chat_message_delta` | субтитры/текст по мере речи; `direction:"out"` — ассистент |
+| сервер → клиент | `relay_message` | целое сообщение (текст/картинка) |
+| сервер → клиент | `usage_update` | `session_remaining_s`, `audio_remaining_s`, `hang_up`, `reconnect` |
+| сервер → клиент | `goodbye`, `close_ready`, `close_request` | завершение звонка |
+| сервер → клиент | `spawn_update` | фоновая работа/поиск |
+| клиент → сервер | `action_request` | `{"action":"stop_speaking"}` — barge-in; также `start_listening`, `stop_listening`, `resume_listening` |
+| клиент → сервер | `relay_message` | отправить текст в разговор |
+
+Источники: [voice.html:1640-1668](https://github.com/dyhhhhhh/chatgpt-web-voice/blob/main/static/voice.html#L1640-L1668),
+[seneca README:48-70](https://github.com/IchoTolotos/seneca-speaker/blob/main/firmware/components/speaker_core/README.md#L48-L70),
+[lilo:67-78](https://github.com/swappcloud/lilo/blob/main/docs/chatgpt-voice-protocol.md#L67-L78).
+
+**Barge-in и конец реплики.** Явного `input_audio_buffer.commit`/`response.cancel` здесь нет.
+Сервер сам сегментирует речь по VAD и присылает `state_update`. Клиент должен **локально**
+детектировать речь пользователя во время ответа (RMS микрофона после AEC) и отправить
+`action_request stop_speaking`, затем приглушить/очистить очередь воспроизведения. Так
+делают reference (RMS-калибровка + hold) и seneca (sustained speech + BOOT)
+([voice.html:757-790](https://github.com/dyhhhhhh/chatgpt-web-voice/blob/main/static/voice.html#L757-L790),
+[seneca README:35-36](https://github.com/IchoTolotos/seneca-speaker/blob/main/firmware/README.md#L35-L36)).
+Для push-to-talk можно явно слать `start_listening`/`stop_listening`
+([login-with-chatgpt realtime-voice.mdx:333-336](https://github.com/opencoredev/login-with-chatgpt/blob/main/docs/content/docs/guides/realtime-voice.mdx#L333-L336)).
+
+#### Анти-бот: что из этого нужно именно голосовому endpoint
+
+| Механизм | Нужен `/realtime/wm`? | Доказательство |
+|---|---|---|
+| `accessToken` из `/api/auth/session` | **да** | все реализации; без него 401 |
+| session cookie | **да**, чтобы получить токен | seneca, lilo, btw |
+| `oai-device-id`, `oai-session-id`, client version/build | **да/желательно** | seneca, btw, reference |
+| `/sentinel/chat-requirements` + proof-of-work | **нет** | ни reference, ни seneca, ни lilo, ни btw не шлют `openai-sentinel-token`; seneca в ежедневной работе |
+| Cloudflare Turnstile (`dx`, JS-VM) | **нет** | то же; Turnstile нужен текстовому `/backend-api/f/conversation`, не `/wm` |
+| `cf_clearance` cookie | **нет как обязательное** | рабочие клиенты его не передают; проходит TLS-фингерпринт |
+| браузерный TLS/HTTP-фингерпринт | **да, на edge** | ESP32 напрямую получает challenge; см. ниже |
+| `X-OpenAI-Target-Path/Route` | да у seneca/btw | `chatgpt_wm.c:96-97` |
+
+**Cloudflare — главный барьер, а не криптография.** `chatgpt.com` стоит за Cloudflare;
+нативный TLS-клиент ESP32 получает `cf-mitigated: challenge`, поэтому seneca вынесла
+`/api/auth/session` и `/realtime/wm` на домашний relay, а медиа оставила напрямую
+([seneca Kconfig:32-37](https://github.com/IchoTolotos/seneca-speaker/blob/main/firmware/main/Kconfig.projbuild#L32-L37),
+[seneca relay:1-16](https://github.com/IchoTolotos/seneca-speaker/blob/main/relay/README.md#L1-L16)).
+LILO: «plain Rust HTTP client gets fingerprinted and refused (403)», поэтому offer отправляет
+скрытое окно chatgpt.com с браузерными cookie и Cloudflare clearance
+([lilo:29-30](https://github.com/swappcloud/lilo/blob/main/docs/chatgpt-voice-protocol.md#L29-L30)).
+btw-live: «same cookies get CF 403 from Python; need browser/CDP TLS context or full CF
+clearance» ([btw-live PROTOCOL:105](https://github.com/Warexpor/btw-live/blob/master/re/PROTOCOL.md#L105)).
+При этом HTTP/1.1 с домашнего IP и Node `fetch` с GitHub Actions (Azure, US) проходят;
+workerd/curl по HTTP/2 — нет
+([phase0.md:11-13](https://github.com/IchoTolotos/seneca-speaker/blob/main/docs/phase0.md#L11-L13)).
+То есть блокировка зависит от TLS/HTTP-фингерпринта и IP-репутации, а не от страны сама по
+себе.
+
+`cf_clearance`, если он всё-таки нужен, живёт **15–30 минут** и требует браузерного JS;
+aurora обновляет его отдельным bootstrap-запросом к `/`, `/api/auth/session`,
+`/cdn-cgi/trace` ([cookie_bootstrap.go:14-23](https://github.com/aurora-develop/aurora/blob/main/internal/chatgpt/cookie_bootstrap.go#L14-L23)).
+На ESP32 это не решается: challenge — JS/браузерный, а не арифметика.
+
+#### Proof-of-work: алгоритм и цена (для текстового пути, не для голоса)
+
+Текстовый `/backend-api/f/conversation` требует заголовок `openai-sentinel-token` с
+`{p,t,c,id,flow}`; `p` — requirements-token `gAAAAAC<base64(JSON)>~S`, `t` — Turnstile, `c` —
+sentinel-token с `/sentinel/req`
+([prooftoken.go:334-352](https://github.com/aurora-develop/aurora/blob/main/internal/prooftoken/prooftoken.go#L334-L352)).
+PoW в актуальном SDK (образец 2026-06) — **FNV-1a 32-bit**, не SHA3:
+
+1. Взять 25-элементный fingerprint-config, `config[3] = nonce`, `config[9] = elapsed_ms`.
+2. `base64(JSON.stringify(config))`.
+3. `hash = FNV1a(seed + base64)`, сравнить первые `len(difficulty)` hex-символов с
+   `difficulty` (лексикографически).
+4. Повторять до 500 000 раз; при успехе — `gAAAAAB<base64>~S`.
+
+Источник: [prooftoken.go:258-285](https://github.com/aurora-develop/aurora/blob/main/internal/prooftoken/prooftoken.go#L258-L285),
+FNV-1a — [prooftoken.go:127-140](https://github.com/aurora-develop/aurora/blob/main/internal/prooftoken/prooftoken.go#L127-L140).
+Старый g4f использовал SHA3-512 по `seed + base64` и до 100 000 итераций
+([proofofwork.py:1-40](https://github.com/xtekky/gpt4free/blob/main/g4f/Provider/openai/proofofwork.py#L1-L40)) —
+это уже неактуально; алгоритм меняется вместе с SDK, поэтому устройству пришлось бы
+догонять изменения.
+
+**Цена на ESP32-S3 [оценка].** Одна итерация — JSON ~600–800 Б + base64 + FNV по ~700–900 Б:
+порядка 50–150 мкс на 240 МГц (JSON/base64 дороже самого хеша). При difficulty 3 hex-символа
+ожидание ~4 тыс. итераций → 0,2–0,6 с; при 4 → ~65 тыс. → 3–10 с; худший случай 500 тыс. →
+25–75 с. Это не смертельно, но бессмысленно: голосовому endpoint PoW не нужен. Turnstile же
+требует исполнить обфусцированный JS в виртуальной машине — aurora реализует её на Go
+тысячами строк
+([turnstile.go](https://github.com/aurora-develop/aurora/blob/main/internal/turnstile/turnstile.go)),
+на ESP32 это нецелесообразно.
+
+**Итог по PoW:** FNV-PoW устройство посчитать **может** (секунды, не минуты), Turnstile —
+**нет** (нужен JS-движок и браузерная среда). Но для `/realtime/wm` **ни то, ни другое не
+требуется**; helper нужен только если когда-нибудь понадобится текстовый
+`/backend-api/f/conversation`.
+
+### 8.3 Регион: доступен ли chatgpt.com без VPN
+
+Борт получает `403 unsupported_country_region_territory` от `api.openai.com`. Официальная
+страница перечисляет страны, где поддерживается **ChatGPT на web и mobile, а также API**;
+если страны нет в списке, сервис не поддерживается
+([OpenAI supported countries](https://help.openai.com/en/articles/7947663-chatgpt-and-openai-api-supported-countries-and-territories)).
+России и Беларуси в списке нет; там же сказано: «Accessing or offering access to our services
+outside of the countries and territories listed below may result in your account being blocked
+or suspended». Значит:
+
+- **`chatgpt.com` web voice гео-блокируется так же, как API.** Отдельного «веб-исключения»
+  нет; 403 от API — достаточный признак, что и web-сессия из этого региона не откроется.
+- **VPN-роутер сам по себе не решает.** Он даёт «поддерживаемый» IP, но Cloudflare
+  по-прежнему челленджит TLS-фингерпринт ESP32; нужен relay с браузерным TLS или relay,
+  терминирующий медиа.
+- **Egress relay должен быть в поддерживаемой стране.** Домашний ПК/VPS в RU не подойдёт,
+  даже если он «видит» OpenAI; нужен VPS в поддерживаемой стране (или домашний ПК,
+  подключённый к такому VPN, но тогда relay всё равно нужен).
+- **Что гнать через relay:** минимум — HTTPS auth + SDP (единицы КБ на звонок, плюс
+  обновление cookie раз в сутки). Медиа — UDP WebRTC; если прямой UDP до Azure из региона
+  работает, его можно не гнать. Если не работает — TURN или relay, терминирующий медиа
+  (§8.5). Для рекомендованной схемы (§8.4) через VPS идёт **и сигналинг, и медиа**, но уже
+  как PCM/WSS, а не WebRTC.
+- **Datacenter IP не приговор.** phase0: GitHub Actions (Azure, US) с Node `fetch` получал
+  реальные 200/401; Cloudflare Workers был жёстко заблокирован из-за заголовка `CF-Worker`,
+  а не из-за IP
+  ([phase0.md:11-16](https://github.com/IchoTolotos/seneca-speaker/blob/main/docs/phase0.md#L11-L16)).
+  VPS надо проверять: `GET /api/auth/session` → 200/401, dummy `POST /realtime/wm` →
+  400 `invalid_offer` (значит, edge пропустил).
+
+| Вариант | Что идёт через relay/VPN | Медиа |
+|---|---|---|
+| VPN-роутер на всю сеть | весь IP-трафик платы | напрямую; TLS-фингерпринт ESP32 всё равно челленджится, поэтому нужен ещё relay для auth/SDP |
+| Relay только для сигналинга (seneca-модель) | HTTPS auth + SDP, единицы КБ на звонок | плата ↔ Azure напрямую (UDP) |
+| Relay терминирует WebRTC (рекоменд.) | сигналинг + PCM16/WSS | relay ↔ Azure (UDP), плата ↔ relay (TCP) |
+
+### 8.4 Железо: esp_peer напрямую против relay
+
+Ключевой прецедент: **seneca-speaker** — ESP32-S3 (XIAO ESP32S3, 8 МБ PSRAM), `esp_peer`
+1.5.7, Opus 16 кГц mono, DataChannel stream 0, без STUN/TURN, в ежедневной работе
+([seneca README:1-15](https://github.com/IchoTolotos/seneca-speaker/blob/main/firmware/README.md#L1-L15)).
+То есть прямой путь **технически доказан** на таком же классе чипа. Но у seneca есть
+аппаратный AEC в XVF3800; у нас его нет — нужен ESP-SR AEC с reference из MIC3 (§3.2–3.3).
+
+| Критерий | (a) Прямой `esp_peer` на плате | (b) Relay терминирует WebRTC |
+|---|---|---|
+| Что на устройстве | ICE + DTLS-SRTP + SCTP + Opus enc/dec + AEC | TLS WebSocket + PCM16 + AEC |
+| Internal RAM | esp_peer «minimal <60 КБ» + DTLS 20 КБ + Opus 40–60 КБ + AEC 30.9 КБ + стеки → **130–160 КБ [оценка]** | WS 15–25 КБ + AEC 30.9 КБ + TLS-контекст; TLS-буферы в PSRAM → **50–60 КБ** |
+| PSRAM | RTP/jitter/DC буферы 100–400 КБ по умолчанию (тюнятся), Opus/стеки | кольца PCM 48–96 КБ, jitter 24–48 КБ |
+| CPU core 0 | Opus + SRTP + DTLS + AEC → **25–40% [оценка]** | PCM/WS + AEC → **20–30% [оценка]** |
+| Задержка | минимальная | + RTT до relay (10–100 мс) |
+| Устойчивость | NACK/jitter, UDP | TCP head-of-line |
+| Сложность | высокая, но есть seneca/openai_demo | средняя: aiortc/Node на VPS + WS-протокол |
+| Проверено | seneca, в ежедневной работе | btw-live: «local aiortc + HTTP mint» |
+
+**Память.** При наших ~95 КБ свободной internal (§5.5; текущий замер) прямой путь не
+влезает: даже без BLE (~115 КБ) сумма 130–160 КБ не оставляет запаса под UI и фрагментацию.
+Relay-путь укладывается в 50–60 КБ, если TLS в PSRAM (`CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y`),
+что у нас уже сделано
+([net.c:1-16](firmware/components/os/net.c#L1-L16)).
+`esp_peer` можно частично вынести в PSRAM, но его внутренние буферы и DTLS-контекст —
+не все; гарантий нет **[оценка]**.
+
+**Opus и ресемплинг.** Uplink: Opus encoder принимает 16 кГц mono напрямую, RTP-timestamp
+считается в 48 кГц — **ресемплера 16→48 нет**. Downlink: Opus 48k/2 → 16k mono, один
+resampler; seneca делает это через `av_render`
+([seneca README:45-99](https://github.com/IchoTolotos/seneca-speaker/blob/main/firmware/README.md#L45-L99)).
+Это дешевле, чем оценка «16↔48» в §5.6, но не отменяет стоимость Opus/DTLS.
+
+**Рекомендация для дома: (b), relay терминирует WebRTC.** Причины:
+
+1. Влезает в RAM без выключения BLE и без риска утечек `esp_peer` (#190/#181).
+2. Не требует `esp_peer`/Opus/DTLS на плате; наш `os_net` уже умеет WSS и бинарные кадры
+   ([os.h:355-358](firmware/components/os/include/os.h#L355-L358)).
+3. Relay всё равно нужен из-за Cloudflare (seneca это доказала), а раз он есть — пусть
+   держит и WebRTC, и cookie.
+4. AEC остаётся на плате (он нужен для barge-in), но Opus/SRTP/DTLS уходят на VPS.
+
+Схема:
+
+```text
+ESP32-S3 (mic ES7210 + spk ES8311)
+  │  PCM16 16 kHz mono, 20 ms, binary WSS + JSON control
+  ▼
+VPS / home PC relay (Python aiortc или Node)
+  │  WebRTC: Opus 48k + DataChannel oai-events
+  ▼
+chatgpt.com /realtime/wm  ──► Azure media
+```
+
+Если нужен именно прямой путь (например, нет доверия к VPS), брать seneca как референс:
+`esp_peer` 1.5.7, audio-only offer, `a=setup:active`, stream 0, Opus 16k mono, ICE-lite,
+без STUN/TURN; relay только для auth+mint. Но на нашей плате это потребует выключения BLE
+и, скорее всего, всё равно не оставит запаса internal.
+
+### 8.5 VPS с 3x-ui: что настроить для платы (включая WebRTC)
+
+#### Почему ESP32 не может запустить Xray/VLESS
+
+Xray-core — Go-приложение: десятки МБ кода/данных, Go runtime, goroutines, TLS 1.3 + uTLS
+(подмена ClientHello), XTLS/REALITY, x25519. У Go **нет порта под Xtensa** (`go tool dist
+list` не содержит `xtensa`; RISC-V есть только под Linux/BSD, не под bare-metal ESP-IDF).
+ESP32-S3 — Xtensa LX7, 512 КБ SRAM; разместить там Xray невозможно ни по flash, ни по RAM,
+ни по среде исполнения. Поэтому VLESS-инбаунд 3x-ui для платы бесполезен.
+
+#### Что плата реально может использовать из 3x-ui
+
+3x-ui умеет, помимо VLESS/VMess/Trojan/SS/WireGuard, inbounds **HTTP** и **SOCKS/Mixed**
+([3x-ui README:29](https://github.com/MHSanaei/3x-ui#features),
+[HTTP fixture](https://github.com/MHSanaei/3x-ui/blob/main/frontend/src/test/golden/fixtures/inbound/http-basic.json),
+[SOCKS fixture](https://github.com/MHSanaei/3x-ui/blob/main/frontend/src/test/golden/fixtures/inbound/mixed-basic.json)).
+Оба подходят **только для TCP-сигналинга** (HTTPS auth + SDP, WSS), не для UDP-медиа:
+
+- HTTP inbound: Basic auth (в 3x-ui — `accounts: [{user, pass}]`, в документации Xray —
+  `users`), `CONNECT host:443`; опционально TLS
+  на streamSettings, но тогда плата должна сначала установить TLS **до прокси** (HTTPS
+  proxy), а не TLS до chatgpt.com
+  ([Xray HTTP inbound](https://xtls.github.io/en/config/inbounds/http.html)).
+- SOCKS inbound: `auth: "password"`, `accounts`/`users`, `udp: true|false`, `ip` для UDP
+  ([Xray SOCKS inbound](https://xtls.github.io/en/config/inbounds/socks.html)).
+
+**Поддержка прокси в ESP-IDF 5.5.** В `esp_http_client` и `esp_websocket_client` **нет**
+встроенного HTTP/SOCKS-прокси. Есть только hook кастомного транспорта:
+`CONFIG_ESP_HTTP_CLIENT_ENABLE_CUSTOM_TRANSPORT` и поле `transport` в
+`esp_http_client_config_t`; он заменяет весь транспорт схемы, поэтому TLS придётся делать
+самому
+([esp_http_client.h:231-232](https://github.com/espressif/esp-idf/blob/v5.5/components/esp_http_client/include/esp_http_client.h#L231-L232),
+[Kconfig:25](https://github.com/espressif/esp-idf/blob/v5.5/components/esp_http_client/Kconfig#L25)).
+Практически это означает: либо написать `CONNECT`-транспорт с mbedTLS внутри (300–500 строк),
+либо отдельный минимальный HTTP/1.1-клиент через mbedTLS для двух запросов. Для WSS — то же
+плюс WebSocket-handshake поверх туннеля. Это отдельная задача, не «включить галочку».
+
+##### Если всё-таки использовать 3x-ui как forward proxy (только сигналинг)
+
+1. **HTTP inbound.** Panel → Inbounds → Add → Protocol **HTTP**, порт 8080. В терминах Xray:
+   `{"protocol":"http","settings":{"accounts":[{"user":"board","pass":"<strong>"}],
+   "allowTransparent":false}}`
+   ([Xray HTTP inbound](https://xtls.github.io/en/config/inbounds/http.html)).
+   Аутентификация — Basic. TLS на streamSettings означает **HTTPS proxy**: плата должна
+   сначала сделать TLS до прокси, затем `CONNECT`; иначе логин/пароль идут открытым текстом.
+2. **SOCKS/Mixed inbound (альтернатива).** Protocol **SOCKS** (или Mixed), порт 1080,
+   `{"auth":"password","accounts":[{"user":"board","pass":"<strong>"}],"udp":true,
+   "ip":"<private IP VPS>"}`
+   ([Xray SOCKS inbound](https://xtls.github.io/en/config/inbounds/socks.html)).
+   `udp:true` нужен только для варианта 2 (UDP ASSOCIATE); `ip` — локальный адрес VPS,
+   иначе UDP-relay не поднимется.
+3. **Проверить с ноутбука, не с платы:**
+   `curl -x http://board:<pass>@<vps>:8080 -sS -o /dev/null -w '%{http_code}\n'
+   https://chatgpt.com/api/auth/session` → 200/401;
+   `curl -x socks5h://board:<pass>@<vps>:1080 ...` — то же. Если curl получает 403
+   `cf-mitigated`, проблема не в 3x-ui, а в egress/TLS-фингерпринте VPS.
+4. **На плате реализовать туннель.** HTTP: TCP → `CONNECT chatgpt.com:443 HTTP/1.1` +
+   `Proxy-Authorization: Basic ...` → дождаться `200` → mbedTLS handshake поверх этого fd →
+   обычный HTTP/1.1 POST. SOCKS5: greeting `05 02 00 02` → auth RFC1929 → `CONNECT` →
+   TLS. Для WSS — тот же туннель, затем WebSocket-handshake. Это ~300–500 строк в `os/net.c`
+   или отдельном `os/net_proxy.c`; в IDF 5.5 готового прокси нет (см. выше).
+5. **Медиа через этот прокси не пойдёт:** `CONNECT` — TCP-only. Для WebRTC нужен TURN
+   (вариант 1) или relay (вариант 3).
+
+#### Медиа: три варианта
+
+| Вариант | Как | Плюсы | Минусы |
+|---|---|---|---|
+| **1. TURN/TURNS на VPS** | coturn; в `esp_peer` задать `stun_url = "turns:turn.example.com:5349?transport=tcp"`, `user/psw`; `tcp_support = true` | `esp_peer` уже поддерживает RFC5766/8656 и TURNS с проверкой сертификата; chatgpt.com не надо менять | TURN over TCP = head-of-line; VPS трафик; URL-парсинг внутри закрытой `libpeer_default.a` — проверить smoke-тестом |
+| **2. SOCKS5 UDP ASSOCIATE** | 3x-ui SOCKS inbound `udp: true`; плата делает ASSOCIATE и шлёт UDP в обёртке | один inbound на всё | `esp_peer` не даёт hook на UDP-транспорт (prebuilt lib); нужен свой ICE/UDP слой; MTU/keepalive; не рекомендуется |
+| **3. Relay-приложение на VPS** | relay сам WebRTC-пир к chatgpt.com; плате — PCM/Opus по WSS | не трогает 3x-ui; не нужен TURN; media и сигналинг в одном месте; проще плата | VPS несёт медиа-трафик; задержка +RTT; нужно писать relay |
+
+**Рекомендуется вариант 3.** 3x-ui при этом **не меняется**: relay — отдельный процесс на
+том же VPS, слушает свой порт (например, 8443/WSS), ходит наружу в chatgpt.com. VLESS-
+инбаунд остаётся для других клиентов.
+
+##### Конкретные шаги для варианта 3
+
+1. **Проверить VPS как egress.** С VPS:
+   `curl -sS -o /dev/null -w '%{http_code}\n' https://chatgpt.com/api/auth/session` → 200
+   или 401; `POST /realtime/wm` с пустым SDP → 400 `invalid_offer`. Если 403
+   `cf-mitigated`, использовать `curl_cffi` (impersonate chrome) или Node `fetch`, а не
+   голый Python `requests`; при необходимости сменить IP/локацию VPS.
+2. **Установить relay.** Python 3.11 + `aiortc` + `aiohttp`/`websockets` + `curl_cffi`
+   (или Node + `wrtc`). Relay хранит cookie, получает `accessToken`, строит offer, постит
+   `/realtime/wm`, держит `RTCPeerConnection` и DataChannel, мостит PCM16 16k ↔ Opus 48k.
+   Ориентир — btw-live: «local aiortc + HTTP mint»
+   ([btw-live PROTOCOL:107](https://github.com/Warexpor/btw-live/blob/master/re/PROTOCOL.md#L107)).
+3. **TLS для платы.** Caddy/Nginx с Let's Encrypt на отдельном домене/порту (8443), reverse
+   proxy на `127.0.0.1:8790`; либо TLS внутри relay. Плата подключается
+   `wss://relay.example.com:8443/voice`.
+4. **Firewall.** Открыть только TCP 8443 (или 443) для платы; UDP наружу — для WebRTC к
+   Azure (обычно разрешён). 3x-ui-порты не трогать.
+5. **systemd.** `Restart=always`, env-файл с `CHATGPT_COOKIE`, `RELAY_TOKEN`, лог без
+   заголовков/тел.
+6. **Плата.** Settings → «Ассистент» → Relay URL + secret → Test → Save. Токен ChatGPT на
+   плате не нужен.
+
+##### Если всё-таки нужен TURN (вариант 1)
+
+`/etc/turnserver.conf`:
+
+```ini
+listening-port=3478
+tls-listening-port=5349
+fingerprint
+lt-cred-mech
+user=board:STRONG_PASSWORD
+realm=turn.example.com
+cert=/etc/letsencrypt/live/turn.example.com/fullchain.pem
+pkey=/etc/letsencrypt/live/turn.example.com/privkey.pem
+min-port=49160
+max-port=49200
+no-cli
+no-multicast-peers
+external-ip=<VPS_PUBLIC_IP>
+```
+
+Открыть UDP 3478 и TCP 5349; проверить `turnutils_uclient` с внешней машины. В `esp_peer`:
+`ice_server_cfg_t { stun_url = "turns:turn.example.com:5349?transport=tcp", user, psw }`,
+`tcp_support = true`, `insecure_skip_turn_cert_verify = false`
+([esp_peer_default.h:75-93](https://github.com/espressif/esp-webrtc-solution/blob/main/components/esp_peer/include/esp_peer_default.h#L75-L93)).
+`esp_peer` заявляет RFC5766/8656 и TURN-over-TLS
+([esp_peer README:22-24](https://github.com/espressif/esp-webrtc-solution/blob/main/components/esp_peer/README.md#L22-L24)).
+Клиент сам выбирает ICE-серверы, поэтому chatgpt.com не нужно «разрешать» ваш TURN: relay-
+candidate просто попадает в offer, а ICE-lite-сервер спаривается с ним как с обычным
+srflx/relay-candidate **[вывод из стандарта ICE + практики seneca с prflx]**; проверить
+smoke-тестом, т.к. парсер URL в `esp_peer` закрыт.
+
+### 8.6 Токен и настройки: где что хранить
+
+**Рекомендуемая схема (relay):**
+
+| Секрет | Где | Как вводится |
+|---|---|---|
+| ChatGPT session cookie | на VPS/home PC, в env/закрытом файле relay | один раз руками в файл/страницу relay |
+| ChatGPT `accessToken` | не хранится; получается relay из cookie и живёт в RAM | автоматически |
+| Relay shared secret | на плате, NVS namespace `assist`, ключ `relay_secret` | Settings → «Ассистент» или console |
+| Relay URL | на плате, NVS | Settings/console |
+| Proxy user/pass (если нужен) | на плате, NVS | browser setup page |
+
+Почему не на плате: cookie — это **полный логин** ChatGPT; `accessToken` короткоживущий, а
+прямой HTTPS к chatgpt.com с ESP32 всё равно блокируется Cloudflare. Держать секрет на
+relay безопаснее и проще.
+
+**Прямой ответ «куда вставлять accessToken»:** в рекомендованной схеме — **никуда на
+плате**; вставляется session cookie в relay (env/файл/страница relay), а `accessToken`
+relay получает сам. Если токен нужен именно на устройстве для теста — консольная команда
+`assist token <jwt>` (значение не логировать) или поле «Токен» на браузерной странице;
+`os_text_input` для JWT не подходит (63 байта). Помнить: токен умрёт через дни, для
+постоянной работы — cookie.
+
+**Если нужен прямой путь (seneca-модель):** на плате хранить именно **session cookie**
+(`.0`/`.1`), а не `accessToken`: cookie живёт долго и ротируется, токен — короткий. Ввод —
+только через браузерную страницу: `os_text_input` ограничен **63 байтами UTF-8**
+([os.h:259-261](firmware/components/os/include/os.h#L259-L261)), а JWT/cookie — килобайты.
+Консольная команда `assist cookie <...>` годится для bring-up, но не для повседневного ввода.
+`settings.c` хранит только int32 в namespace `sys`
+([settings.c:1-6](firmware/components/os/settings.c#L1-L6)); строки/блобы — отдельный
+namespace `assist` через `nvs_set_str`/`nvs_set_blob`, с маскированием в логах.
+
+### 8.7 Локальная страница настройки на устройстве
+
+Запуск: Settings → «Ассистент» → кнопка «Настроить с телефона». На экране — URL
+`http://<board-ip>:8080/`, QR и 6-значный PIN. Страница живёт только пока открыт этот экран
+(плюс 10 минут idle); при выходе сервер останавливается. Это отдельная задача, не часть
+текущего ресерча.
+
+#### Экранные поля
+
+- **ChatGPT**: session cookie `.0`, `.1` (или JSON-карта) — только для прямого режима;
+  в relay-режиме поле скрыто/не нужно. Допустим и `accessToken` для быстрого теста, но он
+  короткоживущий: для постоянной работы — cookie. Показывать email аккаунта после проверки.
+- **Relay**: URL (`wss://...`), shared secret, интервал ping.
+- **Proxy (опционально)**: тип `none|http|socks5`, host, port, user, pass, TLS on/off.
+  Только для сигналинга; медиа — см. §8.5.
+- **Голос**: voice (`cove`, `juniper`, `maple`, `ember`, `breeze`, `fathom`, `glimmer`,
+  `orbit`, `vale`), language (`ru-RU`/`auto`), model (для web-пути игнорируется), barge-in
+  sensitivity (RMS threshold/hold ms), mic gain, speaker volume, wake word cutoff
+  (по умолчанию 0.72).
+- **Действия**: Save, Test connection, Clear credentials, Close.
+
+#### Endpoints
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| GET | `/` | встроенный HTML (flash, `EMBED_FILES`) |
+| GET | `/api/config` | JSON; секреты **маскированы**: `{"relay_secret_set":true,...}`, без значений |
+| POST | `/api/config` | частичное обновление; пустая строка = «не менять»; `"clear":true` = удалить |
+| POST | `/api/test` | DNS/TCP/TLS/relay-auth/ChatGPT-auth по шагам, вернуть latency и код |
+| GET | `/api/status` | IP, heap, состояние voice, последняя ошибка |
+| POST | `/api/close` | остановить сервер |
+
+Все `/api/*` требуют `X-Setup-PIN`; `Content-Type: application/json`; ответы
+`Cache-Control: no-store`.
+
+Пример `POST /api/config` (пустой `secret` = не менять; `"clear":true` = удалить):
+
+```json
+{
+  "relay": { "url": "wss://relay.example.com:8443/voice", "secret": "" },
+  "proxy": { "type": "none" },
+  "voice": {
+    "voice": "juniper", "language": "ru-RU", "model": "",
+    "barge_db": -38, "barge_hold_ms": 250,
+    "mic_gain": 1.0, "volume": 70, "wake_cutoff": 0.72
+  },
+  "chatgpt": { "cookie_0": "", "cookie_1": "" }
+}
+```
+
+`GET /api/config` возвращает то же без секретов: `"secret_set": true`,
+`"cookie_set": true`, `"email": "..."`, без значений cookie/пароля. Поле `chatgpt` в
+рекомендованном relay-режиме можно не показывать; `model` для web-пути игнорируется.
+
+#### Память
+
+`esp_http_server` по умолчанию: task stack **4096 Б internal**, `max_open_sockets=7`,
+`max_req_hdr_len=1024`
+([esp_http_server.h:53-65](https://github.com/espressif/esp-idf/blob/v5.5/components/esp_http_server/include/esp_http_server.h#L53-L65)).
+Для setup-страницы ставить `max_open_sockets=2`, `lru_purge_enable=true`,
+`max_req_hdr_len=1024`; итого **~8–12 КБ internal [оценка]** (стек + таблица сокетов +
+буферы заголовков) плюс 4–8 КБ PSRAM на JSON. HTML — в flash, не в RAM. TLS для страницы не
+нужен; если включать — +20–30 КБ и сертификат, не рекомендуется.
+
+#### Безопасность
+
+- PIN генерируется `esp_random` при старте, показывается только на устройстве; сравнение
+  constant-time; 5 неверных попыток → стоп.
+- Сервер слушает только STA-интерфейс, порт 8080; не AP; только 2 сокета.
+- Секреты никогда не отдаются в GET; в логах — ни заголовков, ни тел, ни cookie.
+- `Cache-Control: no-store`, `X-Frame-Options: DENY`, без CORS.
+- Предупреждение в UI: cookie — полный доступ к аккаунту; на плату лучше не вводить, а
+  держать на relay. Кнопка «Clear credentials» стирает namespace `assist` и перезагружает
+  voice.
+- Если нужен TLS на странице (не обязательно): self-signed сертификат + предупреждение
+  браузера; +20–30 КБ.
+
+#### Задачи на реализацию
+
+1. `os/assistant_setup.c/h`: `esp_http_server`, PIN, endpoints, NVS `assist`, маскирование.
+2. `apps/settings.c`: раздел «Ассистент», кнопка запуска, экран с URL/QR/PIN, остановка при
+   выходе.
+3. QR: в репозитории своего QR-энкодера нет; добавить маленький C-энкодер (~2–3 КБ flash)
+   или показывать только URL (QR — удобство, не требование).
+4. `os/assistant.c`: WSS-клиент к relay, PCM16 16k/20 мс бинарными кадрами, JSON control
+   (`stop`, `mute`, `state`), реконнект.
+5. `os/audio.c`: call-режим TDM 4ch (MIC1 + MIC3 ref), ESP-SR AEC, кольца PCM.
+6. (Опционально) `os/net.c`: HTTP CONNECT/SOCKS5 для сигналинга, если relay недоступен
+   напрямую; не нужен для рекомендованной схемы.
+
+### 8.8 Итог
+
+**Вердикт (5 строк):**
+
+1. **Да, бесплатный веб-голос технически воспроизводим:** `POST /realtime/wm?dcid=0` +
+   `accessToken` из `/api/auth/session`, без API-ключа; Free — ограниченный
+   **GPT-Live-1.1 Quip**, full duplex.
+2. **Блокирует не криптография, а Cloudflare:** ESP32 напрямую получает
+   `cf-mitigated: challenge`; нужен relay/VPS с браузерным TLS.
+3. **Вторая блокировка — регион:** доступ к chatgpt.com покрыт тем же списком supported
+   countries; из неподдерживаемой страны (например, RU/BY) нужен egress в поддерживаемой
+   стране (VPS), иначе 403/блокировка аккаунта.
+4. **Прямой `esp_peer`+Opus+AEC на плате не влезает** в ~95 КБ internal (130–160 КБ
+   [оценка]); рекомендуется relay, терминирующий WebRTC, и PCM16 16k по WSS.
+5. **Юридически это неофициальный endpoint:** ToS-риск, аккаунт могут ограничить; для
+   продукта — только официальный Realtime API (§2.5).
+
+**Минимальная архитектура:** плата (mic/speaker + ESP-SR AEC) ↔ WSS PCM16 16k ↔ relay на
+VPS в поддерживаемой стране (cookie + `accessToken` + `aiortc`/Node WebRTC + DataChannel
+`oai-events`) ↔ `chatgpt.com/realtime/wm` ↔ Azure media. 3x-ui не меняется; TURN не нужен,
+пока relay сам терминирует медиа.
+
+**Что должен сделать пользователь:** (1) бесплатный ChatGPT-аккаунт, залогиненный в
+поддерживаемой стране; (2) VPS в поддерживаемой стране, проверить `/api/auth/session` →
+200/401 и dummy `/realtime/wm` → 400 `invalid_offer`; (3) один раз положить session cookie
+(`.0`/`.1`) в relay; (4) запустить relay и ввести на устройстве только relay URL + secret;
+(5) принять ToS-риск и риск блокировки аккаунта.
+
+**Риски:** недокументированный endpoint может измениться без предупреждения; Cloudflare
+может ужесточить fingerprint; free-лимиты не опубликованы и меняются; cookie = полный
+доступ к аккаунту (хранить только на relay, NVS-шифрование желательно); аудио/видео клипы
+Live хранятся 30 дней по данным OpenAI
+([Voice FAQ](https://help.openai.com/en/articles/20001274-chatgpt-voice)); TURN/VPS добавляет
+задержку и трафик; barge-in со встроенным динамиком без AEC практически невозможен.
+
+**Открытые вопросы:**
+
+1. Точный минимальный набор заголовков `/realtime/wm`: reference работает без
+   `OAI-Session-Id`/`chatgpt-account-id`, seneca шлёт все; проверить на живом аккаунте.
+2. Нужна ли inert video m-line именно нашему relay (seneca без неё работает, SDK
+   login-with-chatgpt — с ней).
+3. Реальный free-лимит минут/сутки и поведение `usage_update` на Free (2 ч — это cap
+   сессии, не доказанный дневной лимит).
+4. Переживёт ли relay `cf_clearance`/TLS-фингерпринт при смене Cloudflare; нужен ли
+   headless-браузер как fallback.
+5. Поддерживает ли `esp_peer` TURNS-URL с `?transport=tcp` в закрытой `libpeer_default.a`
+   (README заявляет RFC8656, но парсер не виден).
+
+---
+
+## 9. AEC
+
+Реализация: `firmware/components/os/aec.c` (`aec.h`) — обёртка над «plain» AEC из ESP-SR,
+`audio.c` — кольцо программной reference и диагностика, `assistant.c` — тракт
+`mic → AEC(mic, ref) → gain → relay`. Проверено на хосте (обёртка, FIFO кадров, кольцо,
+NLP, ERLE); на плате требуются замеры `mem`, `audio delay` и ERLE в звонке.
+
+### 9.1 Библиотека
+
+| Факт | Значение |
+|---|---|
+| Компонент | `espressif/esp-sr` **2.6.2** (registry, 2026-11-11), зависимости `esp-dl 3.3.13`, `dl_fft >= 0.6.0`, `espressif/cjson ^1.7.19`; `esp-dsp 1.8.0` — только для esp32/s2/c3/c5/c6, не для S3 |
+| IDF | `idf: ">=5.0"`; проект на **5.5.6** |
+| Лицензия | **ESPRESSIF MIT License** (Copyright (c) 2018 Espressif Systems (Shanghai) PTE LTD): разрешено «for use on all ESPRESSIF SYSTEMS products», дальше — обычный MIT |
+| API (не AFE) | `aec_create_from_config(&aec_config_t)` → `aec_get_chunksize()` → `aec_process(h, mic, ref, out)` → `aec_destroy(h)`; плюс `aec_create(16000, 4, 1, mode)` как legacy-путь |
+| Режим | `AEC_MODE_FD_LOW_COST` — линейный фильтр + собственный NLP (документация: NLP действует только в FD), `nlp_level = AEC_NLP_LEVEL_AGGR`, `filter_length = 4` |
+| Кадр / частота | FD и SR — **32 мс = 512 сэмплов** при 16 кГц; VOIP — 16 мс = 256. Только 16 кГц |
+| Память | `aec_config_t.caps = MALLOC_CAP_SPIRAM \| MALLOC_CAP_8BIT`: инстанс в PSRAM. Документированные цифры (ESP32-P4 @240 МГц, дефолтные caps) для `FD_LOW_COST`: **30.9 КБ internal + 90.0 КБ PSRAM**; `SR_LOW_COST` — 18.8 КБ + 64.0 КБ; `VOIP_LOW_COST` — 26.9 КБ + 64.1 КБ |
+| CPU | док.: `FD_LOW_COST` — **6.28 мс на 32-мс кадр = 19.6 %** одного ядра P4 @240 МГц; `SR_LOW_COST` — 2.29 мс / 7.2 %; `VOIP_LOW_COST` — 4.37 мс / 27.3 %. Для S3 (240 МГц, без AI-расширений P4) **[оценка +20–50 %]**, т.е. ~25–30 % ядра при FD; замер на плате — открытый пункт |
+| Flash / модели | Ни одна модель WakeNet/MultiNet не включается: все `CONFIG_SR_WN_*`/`CONFIG_SR_MN_*` по умолчанию `n`, `CONFIG_MODEL_IN_FLASH=y` (дефолт). AEC — код в `libesp_audio_processor.a`, статические архивы линкуются по объектам, модели не тянутся. `partitions.csv` уже содержит `model` (3 МБ); при `CONFIG_PARTITION_TABLE_CUSTOM=y` esp-sr собирает `srmodels.bin`, но с пустым набором моделей это «No speech models loaded» (килобайты, не мегабайты) |
+| sdkconfig | новых строк не требуется. Модели остаются выключенными; `SPIRAM_*` из `memory-budget` уже достаточны |
+
+Память нашей обёртки (PSRAM): кольцо reference 16 КБ (8192 × int16), три FIFO по
+`2*512 + 3*320 = 1600` сэмплов (3.2 КБ каждое), три кадровых буфера по 1 КБ. Internal — только
+TCB/стек задачи (AEC работает на задаче assistant, без новой задачи). Прибор `audio delay`
+дополнительно берёт 16 КБ + 12 КБ PSRAM на время замера и освобождает их.
+
+### 9.2 Reference и задержка
+
+- **Программная (по умолчанию, `AEC_REF_HW 0`)**: каждый сэмпл, принятый
+  `i2s_channel_write()` в `audio_play_write()` (и три блока тишины, которыми
+  `audio_play_start()` выталкивает старый DMA), пишется в PSRAM-кольцо
+  (`aec_ref_put`). Это точная копия того, что получил кодек: downlink + cue + тишина.
+- **Аппаратная (`AEC_REF_HW 1`)**: `audio_read_ref()` → MIC3 (аналоговый отвод ES8311).
+  В `audio ref` отвод дал 1.8 mean |x| против 142 у MIC1 — поэтому по умолчанию выключен;
+  тракт для проверки оставлен.
+- Спаривание: блок микрофона в позиции `c` сравнивается с кольцом в `c − D`. **D по
+  умолчанию 640 сэмплов (40 мс)** = очередь TX DMA (до 30 мс) + кодек + акустика;
+  для HW-reference — 32. Переопределяется ключом `aec_delay` (0…2048) через
+  `assist_cfg_get_int()`; пишется в NVS при `assist_cfg_init()`.
+- `audio delay` (код в `audio.c`): армирует уровень −20 дБ, выталкивает 200 мс тишины,
+  проигрывает 32-мс чирп 400→3200 Гц (Ханн, амплитуда 3000 ≈ −20.8 dBFS) в начале окна
+  захвата, пишет 384 мс тишины, затем ищет лаг нормированной взаимной корреляцией
+  захвата с кольцом (грубый шаг 4, затем ±4 по одному сэмплу). Печатает сэмплы и мс.
+  Запускать без активного звонка.
+- **Баг `audio slots`**: команда усредняла первый ровно секундный интервал захвата, а
+  первые ~60 мс в нём — это содержимое 30-мс очереди TX и 30-мс DMA RX *до* тона; уровень
+  теста применялся через `audio_set_volume_db()`, который был no-op, если воспроизведение
+  ещё не стартовало, и `audio_play_start()` оставлял DAC замьюченным при пользовательской
+  громкости 0. Теперь уровень «армируется» и применяется в `audio_play_start()`, первые
+  200 мс отбрасываются, печатается уровень реально поставленного тона (`tone`) и регистры
+  ES8311 (mute/vol) — так «тишина при работающем динамике» сразу видна, а не маскируется.
+
+### 9.3 Тракт и защита
+
+- Uplink: `mic → aec_process_block(mic, ref) → uplink_sample (gain) → relay`.
+- Barge-in и `OS_EVT_VOICE_ACTIVITY` считаются на **выходе AEC**, а не на сыром микрофоне.
+- Стоп-слово: отдельная модель microWakeWord «Stop» (`STOP_MODEL_*`, wakeword.md «Stop») слушает
+  выход AEC **до** шлюза эха и до усиления; срабатывание делает то же, что barge-in по
+  громкости. `barge_in` 0 выключает только перебивание по громкости, стоп-слово работает всегда.
+- На плате ESP-SR даёт лишь 7–14 дБ подавления (динамик громкий и рядом с микрофоном, эхо в
+  микрофоне громче reference), поэтому после AEC стоит адаптивный «шлюз эха» (`aec.c`,
+  `AEC_GATE_*`): пока играет downlink (+200 мс хвоста), блок глушится на 30 дБ, если выход AEC
+  не превышает в 3 раза выученную связь `c = out/ref` (EMA в логарифмах); речь поверх ответа
+  (≥ 120 мс выше порога) проходит без ослабления и запускает перебивание. Глушёные блоки не
+  считаются речью для barge-in и `OS_EVT_VOICE_ACTIVITY`. Задержка software-reference —
+  64 сэмпла (`audio delay` на плате мерил 119–183; reference не может быть новее эха).
+- Кадры: 320-сэмпловые блоки → FIFO → 512-сэмпловый кадр; выходной FIFO загрунтован одним
+  кадром тишины, поэтому каждый блок отдаёт ровно свои 320 сэмплов (задержка 32 мс), без
+  аллокаций в блоке.
+- Лог каждые 5 с звонка: `aec 5s: ref|x| N, mic|x| N, out|x| N, erle_db X, delay D`
+  (ERLE = 20log10(mic/out) только по блокам, где reference активен).
+
+### 9.4 Открытые пункты
+
+1. `tools/console.py mem` в звонке: сколько internal реально занял AEC с
+   `caps = PSRAM` (док. 30.9 КБ — измерено на P4 с дефолтными caps).
+2. `audio delay` на плате → какое D реальное (ожидание 500–800 сэмплов) и стабильно ли оно
+   между звонками.
+3. ERLE и число ложных barge-in в живом разговоре; при нехватке CPU — `SR_LOW_COST`
+   (7.2 % на P4, без встроенного NLP: остаётся только наш).
+4. `audio slots` после фикса: видно ли MIC3-отвод при `s1` (сейчас 1.8).

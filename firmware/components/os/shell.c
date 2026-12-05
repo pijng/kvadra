@@ -88,7 +88,8 @@ static const char *TAG = "os.shell";
 
 typedef enum {
     STROKE_NONE, STROKE_SHADE, STROKE_BELOW_SHADE, STROKE_BACK, STROKE_HOME, STROKE_SWITCHER, STROKE_APP,
-    STROKE_PAGER, STROKE_SLIDER, STROKE_SCROLL, STROKE_LOCK, STROKE_MENU, STROKE_WAKE, STROKE_KEYBOARD,
+    STROKE_PAGER, STROKE_SLIDER, STROKE_WHEEL, STROKE_SCROLL, STROKE_LOCK, STROKE_MENU, STROKE_WAKE, STROKE_KEYBOARD,
+    STROKE_ALARM,
 } stroke_kind_t;
 
 typedef struct {
@@ -301,6 +302,7 @@ static void close_app(inst_t *in)
     }
     pager_release_owner(in->root);
     slider_release_owner(in->root);
+    wheel_release_owner(in->root);
     scroll_release_owner(in->root);
     os_node_destroy(in->root);
     free(in->snap);
@@ -333,6 +335,7 @@ static inst_t *ensure_running(const os_app_t *app)
     os_node_set_visible(in->root, false);
     pager_set_owner(in->root);
     slider_set_owner(in->root);
+    wheel_set_owner(in->root);
     scroll_set_owner(in->root);
     app->create(in->root);
     pager_set_owner(NULL);
@@ -967,7 +970,9 @@ static void stroke_start(const cst9220_sample_t *p)
     s.t0 = p->t_us;
     s.open0 = s.open.x;
     s.scroll0 = s.scroll.x;
-    if (lock_sleeping()) {
+    if (alarm_ui_covers()) {
+        s.stroke = STROKE_ALARM;    /* the ring screen takes every touch */
+    } else if (lock_sleeping()) {
         s.stroke = STROKE_WAKE;     /* a tap wakes the screen; nothing else gets the touch */
     } else if (lock_menu_open()) {
         s.stroke = STROKE_MENU;
@@ -990,6 +995,8 @@ static void stroke_start(const cst9220_sample_t *p)
         s.stroke = STROKE_HOME;
     } else if (p->x < BACK_EDGE && s.fg) {
         s.stroke = STROKE_BACK;
+    } else if (wheel_grab(p->x, p->y)) {
+        s.stroke = STROKE_WHEEL;    /* value wheel: follows the finger from the first pixel */
     } else if (slider_grab(p->x, p->y, false)) {
         s.stroke = STROKE_SLIDER;   /* follows the finger from the first pixel, no slop */
     } else {
@@ -1001,7 +1008,9 @@ static void stroke_start(const cst9220_sample_t *p)
 static void stroke_move(const cst9220_sample_t *p)
 {
     const int dx = p->x - s.x0, dy = p->y - s.y0;
-    if (s.stroke == STROKE_SLIDER) {
+    if (s.stroke == STROKE_WHEEL) {
+        wheel_drag(dy);
+    } else if (s.stroke == STROKE_SLIDER) {
         slider_drag(dx, dy);
     }
     if (s.stroke == STROKE_MENU) {
@@ -1115,6 +1124,11 @@ static void stroke_end(const cst9220_sample_t *hist, int i)
     stroke_velocity(hist, i, &vx, &vy);
 
     switch (s.stroke) {
+    case STROKE_ALARM:
+        if (tap) {
+            alarm_ui_tap(p->x, p->y);
+        }
+        break;
     case STROKE_WAKE:
         if (tap) {
             lock_tap_wake();
@@ -1177,6 +1191,9 @@ static void stroke_end(const cst9220_sample_t *hist, int i)
         break;
     case STROKE_SLIDER:
         slider_release(!s.moved, s.x0);
+        break;
+    case STROKE_WHEEL:
+        wheel_release(!s.moved, p->y, vy);
         break;
     case STROKE_HOME:
         s.hb_y.target = 0;              /* any outcome: the bar springs back to rest */
@@ -1280,8 +1297,15 @@ static void events_update(void)
                 bt_set_enabled(e.value != 0);
                 cc_button_update(&s.bt_btn, e.value);
                 bar_layout();
-            } else if (!strcmp(e.key, OS_SETTING_MIC)) {
-                voice_set_enabled(e.value != 0);
+            } else if (!strcmp(e.key, OS_SETTING_MIC) || !strcmp(e.key, OS_SETTING_ASSISTANT)) {
+                /* The wake word listens only while both the microphone and the assistant are on */
+                voice_set_enabled(os_setting_get(OS_SETTING_MIC, 1) && os_setting_get(OS_SETTING_ASSISTANT, 1));
+                if (!strcmp(e.key, OS_SETTING_ASSISTANT) && !e.value) {
+                    assistant_stop();               /* returns at once; the call tears down */
+                    os_app_quit("andromeda");
+                }
+            }
+            if (!strcmp(e.key, OS_SETTING_MIC)) {
                 cc_button_update(&s.mic_btn, e.value);
                 bar_layout();
             } else if (!strcmp(e.key, OS_SETTING_BRIGHTNESS)) {
@@ -1292,11 +1316,14 @@ static void events_update(void)
             } else if (!strcmp(e.key, OS_SETTING_VOLUME)) {
                 os_slider_set(s.volume, e.value);
             }
+        } else if (e.id == OS_EVT_ALARM) {
+            alarm_ui_event(&e);
         } else if (e.id == OS_EVT_BATTERY) {
             bar_layout();
         } else if (e.id == OS_EVT_WIFI) {
             bar_layout();
-        } else if (e.id == OS_EVT_WAKE_WORD) {
+        } else if (e.id == OS_EVT_WAKE_WORD && os_alarm_ringing() < 0 &&
+                   os_setting_get(OS_SETTING_ASSISTANT, 1)) {
             lock_wake_open();
             lock_activity();
             os_app_launch("andromeda");
@@ -1395,6 +1422,7 @@ void shell_frame(float dt)
     }
     shade_place();
     pager_step(dt);
+    wheel_step(dt);
     anim_step(dt);
     scroll_step(dt);
     tr_step(dt);
@@ -1522,6 +1550,8 @@ esp_err_t os_start(const os_config_t *config)
     wifi_start();
     bt_start();
     net_start();
+    assist_cfg_init();
+    alarm_start();
     voice_start();
     s.full = heap_caps_malloc((size_t)W * H * 2, MALLOC_CAP_SPIRAM);
     ESP_RETURN_ON_FALSE(s.full, ESP_ERR_NO_MEM, TAG, "transition picture");

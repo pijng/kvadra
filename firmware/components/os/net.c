@@ -79,6 +79,7 @@ typedef struct {
     uint16_t id;
     char *url;
     char *headers;
+    char *cert_pem;                     /* pinned CA for os_net_ws_open_cert, else NULL */
     esp_websocket_client_handle_t client;
     os_net_ws_state_t state;
     /* Flags for the WebSocket worker (the public functions only set them) */
@@ -518,7 +519,11 @@ static void ws_open_client(ws_slot_t *w)
     esp_websocket_client_config_t cfg = {
         .uri = w->url,
         .headers = w->headers,
-        .crt_bundle_attach = esp_crt_bundle_attach,
+        /* A pinned certificate is the only CA: no bundle, and the CN is not checked at all
+         * (the board reaches the relay by IP or by any name; the key pins the identity). */
+        .crt_bundle_attach = w->cert_pem ? NULL : esp_crt_bundle_attach,
+        .cert_pem = w->cert_pem,
+        .skip_cert_common_name_check = w->cert_pem != NULL,
         .disable_auto_reconnect = true,     /* the app decides when to come back */
         .network_timeout_ms = NET_IO_TIMEOUT_MS,
         .buffer_size = NET_WS_CHUNK,
@@ -528,6 +533,9 @@ static void ws_open_client(ws_slot_t *w)
         .task_core_id_set = true,
         .task_core_id = NET_TASK_CORE,
     };
+    if (w->cert_pem) {
+        cfg.ping_interval_sec = 15;         /* the relay voice session relies on the keepalive */
+    }
     ws_state_set(w, OS_NET_WS_CONNECTING);
     esp_websocket_client_handle_t c = esp_websocket_client_init(&cfg);
     if (!c || esp_websocket_register_events(c, WEBSOCKET_EVENT_ANY, ws_event, w) != ESP_OK ||
@@ -574,13 +582,16 @@ static void ws_release_slot(ws_slot_t *w)
     esp_websocket_client_handle_t c = NULL;
     char *url = NULL;
     char *headers = NULL;
+    char *cert_pem = NULL;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     c = w->client;
     url = w->url;
     headers = w->headers;
+    cert_pem = w->cert_pem;
     w->client = NULL;
     w->url = NULL;
     w->headers = NULL;
+    w->cert_pem = NULL;
     w->in_use = false;
     w->open_req = w->close_req = w->free_req = false;
     xSemaphoreGive(s_lock);
@@ -590,6 +601,7 @@ static void ws_release_slot(ws_slot_t *w)
     }
     heap_caps_free(url);
     heap_caps_free(headers);
+    heap_caps_free(cert_pem);
     xSemaphoreTake(w->lock, portMAX_DELAY);
     w->used = w->head = w->tail = 0;
     w->state = OS_NET_WS_CLOSED;
@@ -779,7 +791,7 @@ void os_net_free(int id)
     }
 }
 
-int os_net_ws_open(const char *url, const char *headers)
+static int ws_open_common(const char *url, const char *headers, const char *ca_pem)
 {
     if (!s_lock || !url || !*url) {
         return OS_NET_ERR_ARG;
@@ -787,11 +799,21 @@ int os_net_ws_open(const char *url, const char *headers)
     if (strncasecmp(url, "ws://", 5) && strncasecmp(url, "wss://", 6)) {
         return OS_NET_ERR_ARG;
     }
+    if (ca_pem && !*ca_pem) {
+        return OS_NET_ERR_ARG;
+    }
     if (!wifi_connected()) {
         return OS_NET_ERR_STATE;
     }
     char *url_copy = dup_psram(url);
     char *headers_copy = headers ? dup_psram(headers) : NULL;
+    char *cert_copy = ca_pem ? dup_psram(ca_pem) : NULL;
+    if (!url_copy || (headers && !headers_copy) || (ca_pem && !cert_copy)) {
+        heap_caps_free(url_copy);
+        heap_caps_free(headers_copy);
+        heap_caps_free(cert_copy);
+        return OS_NET_ERR_BUSY;
+    }
     int id = OS_NET_ERR_BUSY;
     size_t index = 0;
     ws_slot_t *slot = NULL;
@@ -803,6 +825,7 @@ int os_net_ws_open(const char *url, const char *headers)
             slot->id = next_id_locked();
             slot->url = url_copy;
             slot->headers = headers_copy;
+            slot->cert_pem = cert_copy;
             slot->client = NULL;
             slot->open_req = true;
             slot->close_req = slot->free_req = slot->close_published = false;
@@ -815,11 +838,27 @@ int os_net_ws_open(const char *url, const char *headers)
     if (!slot) {
         heap_caps_free(url_copy);
         heap_caps_free(headers_copy);
+        heap_caps_free(cert_copy);
         return s_started ? OS_NET_ERR_BUSY : OS_NET_ERR_STATE;
     }
     const net_cmd_t cmd = { .type = NET_CMD_WS_WAKE, .slot = index };
     xQueueSend(s_ws_q, &cmd, 0);
     return id;
+}
+
+int os_net_ws_open(const char *url, const char *headers)
+{
+    return ws_open_common(url, headers, NULL);
+}
+
+/* As os_net_ws_open, but the server is verified against ca_pem only (PEM, copied into PSRAM for
+ * the connection's lifetime) and the certificate common name is not checked. */
+int os_net_ws_open_cert(const char *url, const char *headers, const char *ca_pem)
+{
+    if (!ca_pem) {
+        return OS_NET_ERR_ARG;
+    }
+    return ws_open_common(url, headers, ca_pem);
 }
 
 int os_net_ws_send(int id, const void *data, size_t len, bool binary)

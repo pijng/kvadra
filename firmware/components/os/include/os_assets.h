@@ -56,5 +56,8 @@ typedef enum {
     OS_ICON_GEAR,   /* 64x64 */
     OS_ICON_CHIP,   /* 64x64 */
     OS_ICON_HASH,   /* 64x64 */
+    OS_ICON_CLOCK,   /* 64x64 */
+    OS_ICON_ALARM_SMALL,   /* 26x26 */
+    OS_ICON_TRASH,   /* 26x26 */
     OS_ICON_COUNT
 } os_icon_t;

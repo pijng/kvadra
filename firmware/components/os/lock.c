@@ -36,6 +36,8 @@ static const char *TAG = "os.lock";
 #define LOCK_IDLE_US        8000000     /* the lock screen goes to sleep after this */
 #define AOD_PERCENT         80          /* AOD panel brightness, % of the user's brightness */
 #define AOD_MIN_BRIGHTNESS  90
+#define ALARM_MIN_BRIGHTNESS 90         /* the ring wakes the panel at least this bright */
+#define ALARM_RAMP_OMEGA    5.0f        /* ~1 s ramp up to the ring brightness */
 #define AOD_COLOR           OS_RGB(232, 232, 232)   /* near white (exact in RGB565) */
 #define AOD_SKY             0           /* starry sky on the AOD: off for now (battery), the code stays; 1 = on */
 
@@ -80,6 +82,11 @@ static struct {
     int64_t last_input_us;
     int minute;
     int shift;
+    /* alarm ring: the panel is up at the alarm brightness, no auto-lock */
+    bool alarm;
+    bool alarm_was_asleep;      /* the panel was asleep before the ring: go back to sleep after */
+    int alarm_full;             /* brightness target while ringing */
+    spring_t alarm_level;       /* 0..1 ramp to alarm_full */
     /* power menu */
     os_node_t *menu, *scrim, *top, *bottom, *pill[2], *knob[2], *label[2];
     bool menu_open;
@@ -87,7 +94,8 @@ static struct {
     spring_t knob_x[2];
     int drag_knob;              /* -1: none */
     float knob0;
-} L = { .drag_knob = -1, .minute = -1, .level = { 1, 0, 1 }, .brightness = -1 };
+} L = { .drag_knob = -1, .minute = -1, .level = { 1, 0, 1 }, .brightness = -1,
+        .alarm_full = ALARM_MIN_BRIGHTNESS };
 
 static const char *const WEEKDAYS[] = { "Воскресенье", "Понедельник", "Вторник", "Среда", "Четверг", "Пятница",
                                         "Суббота" };
@@ -289,6 +297,8 @@ void lock_create_top(os_node_t *parent)
     }
     clock_nodes(L.aod, AOD_COLOR, AOD_COLOR, &L.aod_date, &L.aod_clock);
     os_node_set_visible(L.aod, false);
+    /* The ringing screen, over the sleep cover and the AOD clock */
+    alarm_ui_create(parent);
     L.last_input_us = esp_timer_get_time();
     update_time(true);
 }
@@ -385,8 +395,8 @@ static void menu_close_now(void)
 
 void lock_key(power_key_t key)
 {
-    if (key == POWER_KEY_NONE || L.action != ACT_NONE) {
-        return;
+    if (key == POWER_KEY_NONE || L.action != ACT_NONE || L.alarm) {
+        return;             /* the ring screen owns the device until Стоп / Отложить */
     }
     if (key == POWER_KEY_LONG) {
         wake();
@@ -403,6 +413,49 @@ void lock_key(power_key_t key)
 void lock_tap_wake(void)
 {
     wake();
+}
+
+void lock_alarm_wake(int brightness)
+{
+    if (brightness < ALARM_MIN_BRIGHTNESS) {
+        brightness = ALARM_MIN_BRIGHTNESS;
+    }
+    L.alarm_was_asleep = L.sleeping;
+    float from = 0.0f;
+    if (L.sleeping) {
+        /* Same as wake(), but the lock screen stays locked */
+        if (L.asleep) {
+            set_brightness(0);
+            if (L.disp == DISP_OFF) {
+                co5300_set_power(true);
+            }
+            os_node_set_visible(L.cover, false);
+            os_node_set_visible(L.aod, false);
+            L.asleep = false;
+        }
+        L.sleeping = false;
+        L.level = (spring_t){ 1.0f, 0.0f, 1.0f };
+    } else if (L.brightness > 0) {
+        /* Already on: ramp from where the panel is, no dip */
+        from = (float)L.brightness / (float)brightness;
+        from = fminf(from, 1.0f);
+    }
+    L.alarm = true;
+    L.alarm_full = brightness;
+    L.alarm_level = (spring_t){ .x = from, .target = 1.0f };
+    L.last_input_us = esp_timer_get_time();
+}
+
+void lock_alarm_sleep_if_was(void)
+{
+    if (!L.alarm) {
+        return;
+    }
+    L.alarm = false;
+    if (L.alarm_was_asleep) {
+        L.alarm_was_asleep = false;
+        sleep_now();        /* ramps down, then the AOD or a dark panel again */
+    }
 }
 
 void lock_wake_open(void)
@@ -539,8 +592,13 @@ void lock_frame(float dt)
     const int64_t now = esp_timer_get_time();
     update_time(false);
 
-    /* Auto-lock: idle in an app or at home, or (shorter) on the lock screen */
-    if (!L.sleeping && !L.menu_open && L.action == ACT_NONE) {
+    /* A voice session counts as activity: no auto-lock / AOD while the assistant is on a call */
+    if (assistant_state() != OS_ASSIST_IDLE) {
+        L.last_input_us = now;
+    }
+
+    /* Auto-lock: idle in an app or at home, or (shorter) on the lock screen. Not while ringing */
+    if (!L.sleeping && !L.menu_open && !L.alarm && L.action == ACT_NONE) {
         const int64_t autolock = (int64_t)os_setting_get(OS_SETTING_AUTOLOCK, OS_AUTOLOCK_DEFAULT) * 1000000;
         const int64_t limit = L.locked && L.slide.target == 0 ? LOCK_IDLE_US : autolock;
         if (limit > 0 && now - L.last_input_us > limit) {
@@ -562,11 +620,19 @@ void lock_frame(float dt)
     }
     if (!(L.asleep && L.disp == DISP_OFF)) {
         int full = user_brightness();
-        if (L.asleep) {
+        float level = L.level.x;
+        if (L.alarm) {
+            spring_step_omega(&L.alarm_level, dt, ALARM_RAMP_OMEGA);
+            L.alarm_level.x = fminf(fmaxf(L.alarm_level.x, 0.0f), 1.0f);
+            if (L.alarm_full > full) {
+                full = L.alarm_full;
+            }
+            level = L.alarm_level.x;
+        } else if (L.asleep) {
             full = full * AOD_PERCENT / 100 < AOD_MIN_BRIGHTNESS ? AOD_MIN_BRIGHTNESS : full * AOD_PERCENT / 100;
         }
         /* Perceived brightness is roughly the square root of the level: ramp in squares */
-        set_brightness((int)lroundf(full * L.level.x * L.level.x));
+        set_brightness((int)lroundf(full * level * level));
     }
 
     if (AOD_SKY && L.asleep && L.disp == DISP_AOD) {

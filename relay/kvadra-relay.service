@@ -1,0 +1,32 @@
+[Unit]
+Description=Kvadra voice relay (ChatGPT web voice <-> board WebSocket)
+Documentation=file:/usr/share/doc/kvadra-relay/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kvadra-relay
+Group=kvadra-relay
+ExecStart=/usr/local/bin/kvadra-relay -config /etc/kvadra-relay/config.json
+Restart=always
+RestartSec=2
+# The VPS has ~843 MB RAM and 3x-ui already uses a large share: hard cap the
+# relay well below the 60 MB budget with the Go runtime's soft limit.
+MemoryMax=80M
+Environment=GOGC=50
+Environment=GOMEMLIMIT=64MiB
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/kvadra-relay
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LockPersonality=true
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

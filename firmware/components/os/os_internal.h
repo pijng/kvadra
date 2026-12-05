@@ -64,29 +64,56 @@ void audio_stop(void);
 bool audio_running(void);
 /* Blocking read of n mono samples (10 ms = 160); false on timeout/stopped */
 bool audio_read(int16_t *out, size_t n, int timeout_ms);
+/* Speaker: ES8311 DAC on the same I2S0 port, 16 kHz mono int16. audio_play_write() blocks up to
+ * timeout_ms per 10 ms block and returns the samples consumed. */
+esp_err_t audio_play_start(void);
+void audio_play_stop(void);
+size_t audio_play_write(const int16_t *pcm, size_t n, int timeout_ms);
+/* 0..100, live while playing; always cached for the next audio_play_start() (no NVS on the playback path) */
+void audio_set_volume(int pct);
+/* MIC1 and the ES8311 output tap (MIC3), same frame, aligned; either pointer may be NULL. */
+bool audio_read_ref(int16_t *mic, int16_t *ref, size_t n, int timeout_ms);
+/* Bring-up: quiet chirp -> measured playback-to-capture delay in samples (`audio delay`) */
+esp_err_t audio_delay_probe(int *delay_samples);
+/* Bring-up: play 1 kHz for 1 s at vol; print mean |x| of the 4 raw TDM slots + ES7210 regs */
+#define AUDIO_TEST_DB (-30)   /* quiet level for the service-console audio tests */
+esp_err_t audio_slot_levels(int level_db);
+void audio_set_volume_db(int db);
+void audio_set_test_level_db(int db);
 
-/* Feature frontend (voice_features.c): 16 kHz int16 -> 40 int8 features per 10 ms, exactly as in
- * training. feed() consumes 160 samples and returns true when a new feature frame is ready. */
-esp_err_t voice_features_init(void);
-void voice_features_free(void);
-bool voice_features_feed(const int16_t *pcm160, int8_t out[40]);
+/* Feature frontend (voice_features.h) and streaming models (voice_model.h): multi-instance
+ * handles, used by voice.c (wake word) and assistant.c (stop word in a call) */
 
-/* Model (voice_model.cc, C ABI): the streaming wake word model (wake_model.h) embedded in flash, arena in PSRAM.
- * push() takes one feature frame; every 3rd frame it invokes and returns the probability 0..255
- * (else -1). reset() clears the streaming state. */
-esp_err_t voice_model_init(void);
-void voice_model_free(void);
-void voice_model_reset(void);
-int voice_model_push(const int8_t frame[40]);
-size_t voice_model_arena_used(void);
-
-/* Wake word service (voice.c): runs while OS_SETTING_MIC is on */
+/* Wake word service (voice.c): runs while OS_SETTING_MIC and OS_SETTING_ASSISTANT are both on */
 void voice_start(void);
 void voice_set_enabled(bool on);
+/* A call owns the capture: the task stops reading audio but keeps the model, frontend and I2S
+ * capture initialised, so resume is instant. Non-blocking (queued). */
+void voice_pause(bool paused);
+
+/* ---- alarms (alarm.c, alarm_ui.c) ---- */
+/* Load the store and start the 1 Hz scheduler (os_start) */
+void alarm_start(void);
+/* The ring screen, created over the sleep cover and the AOD clock (lock_create_top) */
+void alarm_ui_create(os_node_t *parent);
+/* OS_EVT_ALARM handling (the shell's events_update) */
+void alarm_ui_event(const os_event_t *e);
+/* The ring screen is up: it takes every touch */
+bool alarm_ui_covers(void);
+/* A tap on the ring screen (the shell's touch routing) */
+void alarm_ui_tap(int x, int y);
+/* Wake the panel for a ring at `brightness`, remembering whether it was asleep */
+void lock_alarm_wake(int brightness);
+/* After the ring: back to the AOD or off when the device was asleep before */
+void lock_alarm_sleep_if_was(void);
 void voice_set_cutoff(int c255);
 void voice_set_log(bool on);
 void voice_status(char *out, size_t n);
-esp_err_t voice_replay(const char *wav_path);
+/* Run a 16 kHz mono WAV through the wake model, or the stop model when stop_word */
+esp_err_t voice_replay(const char *wav_path, bool stop_word);
+/* Assistant config (assistant_setup.c): fill missing defaults and apply the saved wake word
+ * cutoff; call after settings_init() and before voice_start(). */
+void assist_cfg_init(void);
 
 /* ---- wallpaper ---- */
 
@@ -159,6 +186,7 @@ void scene_set_pos_raw(os_node_t *node, int x, int y);
 void anim_forget(const os_node_t *node);
 void pager_forget(const os_node_t *node);
 void slider_forget(const os_node_t *node);
+void wheel_forget(const os_node_t *node);
 void scroll_forget(const os_node_t *node);
 void chart_forget(const os_node_t *node);
 void anim_step(float dt);
@@ -223,6 +251,17 @@ bool slider_grab(int x, int y, bool system_only);
 void slider_drag(int dx, int dy);
 /* tap: the finger did not move, jump to x */
 void slider_release(bool tap, int x);
+
+/* ---- wheel (os_node_wheel) ---- */
+
+void wheel_set_owner(os_node_t *owner);
+void wheel_release_owner(os_node_t *owner);
+/* Touch at (x, y) takes hold of the wheel there; false when there is none */
+bool wheel_grab(int x, int y);
+void wheel_drag(int dy);
+/* tap: the finger did not move, select the row under y. vy: finger velocity, px/s down positive */
+void wheel_release(bool tap, int y, float vy);
+void wheel_step(float dt);
 
 /* ---- scroll view (os_node_scroll) ---- */
 

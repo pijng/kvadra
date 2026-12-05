@@ -1,18 +1,24 @@
 /*
  * Wake word service: listens for the configured wake word (wake_model.h) while OS_SETTING_MIC
- * is on.
+ * and OS_SETTING_ASSISTANT are both on.
  *
  * One long-lived "voice" task (core 0, prio 2, 4 KB internal stack) owns the audio capture,
  * the feature frontend and the streaming model. The UI task only enqueues a command; the heavy
  * work (ES7210/I2S start, AllocateTensors, inference) runs on the service task, so a mic toggle
- * never stalls a frame. The task is created once and waits on the queue while the mic is off:
- * its stack is the only resident cost, and a resident task/queue avoids create/delete races and
- * keeps voice_set_enabled() a plain non-blocking queue send.
+ * never stalls a frame. The task and its queue are created lazily by the first enable: a boot
+ * with either setting off costs no task, no audio and no model. Once created the task stays
+ * resident — blocked on its queue while the service is off — so a later enable is a queue send
+ * and no create/delete race exists; voice_set_enabled() stays a plain non-blocking call.
  *
  * Capture: audio_read() gives 160 mono int16 samples (10 ms). Each block goes to the frontend;
  * every feature frame (10 ms) goes to the model, which invokes every third frame (30 ms) and
  * returns a uint8 probability. Detection uses the mean of the last 5 probabilities against the
  * cutoff from wake_model.h, after a warm-up and with a cooldown.
+ *
+ * Calls: voice_pause(true) stops the reads for the duration of an assistant session. The model,
+ * the feature frontend and the I2S capture stay initialised, so resume is instant (no
+ * AllocateTensors, no ES7210 bring-up); audio_read() splits the stream between concurrent
+ * readers, so leaving the wake word reading would chop the call's uplink to ~30 blocks/s.
  *
  * Internal buffers are deliberately tiny: the 320 B PCM block and the 40 B feature frame are
  * static, the 5-byte probability window is static; no WAV-sized arrays live on the stack.
@@ -30,7 +36,17 @@
 #include "freertos/task.h"
 
 #include "os_internal.h"
+#include "voice_features.h"
+#include "voice_model.h"
 #include "wake_model.h"
+
+/* The selected wake model from components/os/CMakeLists.txt EMBED_FILES (target_add_binary_data).
+ * The same symbols are read here rather than in voice_model.cc, because the service decides which
+ * model an instance gets (the wake word or, for a replay, the stop model). */
+extern const uint8_t wake_model_start[] WAKE_MODEL_START_SYMBOL;
+extern const uint8_t wake_model_end[] WAKE_MODEL_END_SYMBOL;
+extern const uint8_t stop_model_start[] STOP_MODEL_START_SYMBOL;
+extern const uint8_t stop_model_end[] STOP_MODEL_END_SYMBOL;
 
 #define TAG                 "os.voice"
 
@@ -60,10 +76,12 @@ typedef enum {
 typedef enum {
     VOICE_CMD_SET,                              /* reconcile to s_want */
     VOICE_CMD_REPLAY,
+    VOICE_CMD_PAUSE,                            /* wake the task when s_paused changed */
 } voice_cmd_type_t;
 
 typedef struct {
     voice_cmd_type_t type;
+    bool stop;                                  /* replay: run the stop model, not the wake model */
     char path[PATH_MAX];
 } voice_cmd_t;
 
@@ -71,15 +89,16 @@ static const char *state_name(voice_state_t state);
 static void listen_start(void);
 static void listen_stop(void);
 static void listen_block(void);
-static void replay_run(const char *path);
-static void inference_result(int p, bool replay);
+static void replay_run(const char *path, bool stop_word);
+static void inference_result(int p, bool replay, int cutoff);
 
 /* Command queue: the only way into the service task from the UI/console tasks. */
 static QueueHandle_t s_queue;
 static TaskHandle_t s_task;
 
 /* Shared with the UI/console tasks (single word reads/writes are atomic on the ESP32). */
-static volatile bool s_want;                    /* OS_SETTING_MIC (last requested state) */
+static volatile bool s_want;                    /* MIC && ASSISTANT (last requested state) */
+static volatile bool s_paused;                  /* a call owns the capture: do not read audio */
 static volatile voice_state_t s_state;
 static volatile int s_cutoff = WAKE_MODEL_CUTOFF;
 static volatile bool s_log;                     /* print p and the activity level */
@@ -90,6 +109,10 @@ static volatile uint32_t s_frames;
 static volatile int s_last_avg;
 static volatile size_t s_arena_used;
 static int64_t s_retry_at_us;                   /* earliest automatic start retry */
+/* Frontend and model instances, owned by the service task: the wake word while listening, a
+ * temporary stop-word detector during `voice replay ... stop`. Both live in PSRAM. */
+static vf_t *s_vf;
+static vm_t *s_vm;
 /* Owned by the service task only; the resident internal RAM is 320 + 40 + 5 B. */
 static int16_t s_pcm[BLOCK_SAMPLES];            /* one 10 ms block, also the replay read buffer */
 static int8_t s_frame[40];                      /* one frontend frame */
@@ -137,7 +160,7 @@ static void reset_session(void)
 }
 
 /* Probability from the model: slide the window, count warm-up/cool-off and detect. */
-static void inference_result(int p, bool replay)
+static void inference_result(int p, bool replay, int cutoff)
 {
     if (p < 0) {
         return;
@@ -166,7 +189,6 @@ static void inference_result(int p, bool replay)
         return;
     }
 
-    int cutoff = s_cutoff;
     if (cutoff < 0) {
         cutoff = 0;
     } else if (cutoff > 255) {
@@ -186,7 +208,7 @@ static void inference_result(int p, bool replay)
         s_cooldown = COOLDOWN_INFERENCES;
         memset(s_window, 0, sizeof s_window);
         s_window_pos = 0;
-        voice_model_reset();
+        vm_reset(s_vm);
     }
 }
 
@@ -200,36 +222,35 @@ static void listen_start(void)
         s_retry_at_us = esp_timer_get_time() + START_RETRY_US;
         return;
     }
-    err = voice_features_init();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "features: %s", esp_err_to_name(err));
-        voice_features_free();
+    vf_t *vf = vf_open();
+    vm_t *vm = vf ? vm_open(wake_model_start, (size_t)(wake_model_end - wake_model_start),
+                            WAKE_MODEL_ARENA_SIZE)
+                  : NULL;
+    if (!vf || !vm) {
+        ESP_LOGE(TAG, "%s: no memory", vf ? "model" : "frontend");
+        vm_close(vm);
+        vf_close(vf);
         audio_stop();
         s_retry_at_us = esp_timer_get_time() + START_RETRY_US;
         return;
     }
-    err = voice_model_init();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "model: %s", esp_err_to_name(err));
-        voice_model_free();
-        voice_features_free();
-        audio_stop();
-        s_retry_at_us = esp_timer_get_time() + START_RETRY_US;
-        return;
-    }
-
-    s_arena_used = voice_model_arena_used();
+    s_vf = vf;
+    s_vm = vm;
+    s_arena_used = vm_arena_used(s_vm);
     reset_session();
     s_state = VOICE_LISTENING;
     s_retry_at_us = 0;
-    ESP_LOGI(TAG, "listening (cutoff %d, warm-up %d inferences)", s_cutoff, WARMUP_INFERENCES);
+    ESP_LOGI(TAG, "listening (%s, cutoff %d, warm-up %d inferences)", WAKE_MODEL_WORD, s_cutoff,
+             WARMUP_INFERENCES);
 }
 
 /* Reverse order of the start: model, features, capture. */
 static void listen_stop(void)
 {
-    voice_model_free();
-    voice_features_free();
+    vm_close(s_vm);
+    s_vm = NULL;
+    vf_close(s_vf);
+    s_vf = NULL;
     audio_stop();
     s_state = VOICE_OFF;
     s_warmup = 0;
@@ -327,9 +348,9 @@ static void listen_block(void)
     s_fail_streak = 0;
 
     activity(s_pcm);
-    if (voice_features_feed(s_pcm, s_frame)) {
+    if (vf_feed(s_vf, s_pcm, s_frame)) {
         s_frames++;
-        inference_result(voice_model_push(s_frame), false);
+        inference_result(vm_push(s_vm, s_frame), false, s_cutoff);
     }
 }
 
@@ -391,41 +412,52 @@ static bool wav_seek_data(FILE *f, uint32_t *data_size)
 }
 
 /* Run a WAV through exactly the live path (frontend -> frame -> model -> window), pausing the
- * microphone. Runs on the service task; each inference is printed. Detections are counted and
- * printed but not published, so a replay cannot launch the assistant app. */
-static void replay_run(const char *path)
+ * microphone. `stop_word` selects the stop model and its manifest cutoff instead of the wake
+ * model, so the test clips under /storage/test can be scored without the call. Runs on the
+ * service task; each inference is printed. Detections are counted and printed but not published,
+ * so a replay cannot launch the assistant app. */
+static void replay_run(const char *path, bool stop_word)
 {
     const bool was_listening = (s_state == VOICE_LISTENING);
     if (was_listening) {
         audio_stop();                           /* pause capture; features/model are rebuilt */
     }
-    voice_model_free();
-    voice_features_free();
+    vm_close(s_vm);
+    s_vm = NULL;
+    vf_close(s_vf);
+    s_vf = NULL;
 
     s_state = VOICE_REPLAY;
     s_abort_replay = false;
 
-    esp_err_t err = voice_features_init();
-    if (err == ESP_OK) {
-        err = voice_model_init();
-    }
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "replay: init failed: %s", esp_err_to_name(err));
-        voice_model_free();
-        voice_features_free();
+    const uint8_t *model_start = stop_word ? stop_model_start : wake_model_start;
+    const uint8_t *model_end = stop_word ? stop_model_end : wake_model_end;
+    const size_t arena = stop_word ? STOP_MODEL_ARENA_SIZE : WAKE_MODEL_ARENA_SIZE;
+    const int cutoff = stop_word ? STOP_MODEL_CUTOFF : s_cutoff;
+
+    vf_t *vf = vf_open();
+    vm_t *vm = vf ? vm_open(model_start, (size_t)(model_end - model_start), arena) : NULL;
+    if (!vf || !vm) {
+        ESP_LOGE(TAG, "replay: init failed (%s)", vf ? "model" : "frontend");
+        vm_close(vm);
+        vf_close(vf);
         s_state = VOICE_OFF;
         if (was_listening && s_want) {
             listen_start();
         }
         return;
     }
-    s_arena_used = voice_model_arena_used();
+    s_vf = vf;
+    s_vm = vm;
+    s_arena_used = vm_arena_used(s_vm);
 
     FILE *f = fopen(path, "rb");
     if (!f) {
         ESP_LOGE(TAG, "replay: cannot open %s", path);
-        voice_model_free();
-        voice_features_free();
+        vm_close(s_vm);
+        s_vm = NULL;
+        vf_close(s_vf);
+        s_vf = NULL;
         s_state = VOICE_OFF;
         if (was_listening && s_want) {
             listen_start();
@@ -439,7 +471,7 @@ static void replay_run(const char *path)
     s_cooldown = 0;
     s_abort_replay = false;
     s_replay_base = s_frames;
-    voice_model_reset();
+    vm_reset(s_vm);
 
     uint32_t data_size = 0;
     uint32_t left = 0;
@@ -451,7 +483,8 @@ static void replay_run(const char *path)
     }
     unlimited = (data_size == 0xFFFFFFFFU);
     left = data_size;
-    ESP_LOGI(TAG, "replay %s (%s)", path, unlimited ? "until EOF" : "PCM");
+    ESP_LOGI(TAG, "replay %s%s (%s)", stop_word ? "stop: " : "", path,
+             unlimited ? "until EOF" : "PCM");
 
     /* The ESP32 is little-endian, so fread() into int16_t is already WAV sample order. */
     while (!s_abort_replay) {
@@ -464,9 +497,9 @@ static void replay_run(const char *path)
         if (!unlimited) {
             left -= BLOCK_BYTES;
         }
-        if (voice_features_feed(s_pcm, s_frame)) {
+        if (vf_feed(s_vf, s_pcm, s_frame)) {
             s_frames++;
-            inference_result(voice_model_push(s_frame), true);
+            inference_result(vm_push(s_vm, s_frame), true, cutoff);
         }
     }
     fclose(f);
@@ -476,8 +509,10 @@ static void replay_run(const char *path)
              s_abort_replay ? " (aborted)" : "");
 
 done:
-    voice_model_free();
-    voice_features_free();
+    vm_close(s_vm);
+    s_vm = NULL;
+    vf_close(s_vf);
+    s_vf = NULL;
     memset(s_window, 0, sizeof s_window);
     s_window_pos = 0;
     s_warmup = 0;
@@ -505,8 +540,10 @@ static void voice_handle(const voice_cmd_t *cmd)
         }
         break;
     case VOICE_CMD_REPLAY:
-        replay_run(cmd->path);
+        replay_run(cmd->path, cmd->stop);
         break;
+    case VOICE_CMD_PAUSE:
+        break;                          /* the s_paused flag carries the state; this wakes us */
     }
 }
 
@@ -516,8 +553,10 @@ static void voice_task(void *arg)
     for (;;) {
         voice_cmd_t cmd;
         if (s_state == VOICE_OFF) {
-            /* Commands wake us; while the mic is wanted but the start failed, retry slowly. */
-            if (xQueueReceive(s_queue, &cmd, pdMS_TO_TICKS(500)) == pdTRUE) {
+            /* Commands wake us. While the service is off there is nothing else to do, so the
+             * task sleeps on the queue; a wanted-but-failed start retries slowly instead. */
+            const TickType_t wait = s_want ? pdMS_TO_TICKS(500) : portMAX_DELAY;
+            if (xQueueReceive(s_queue, &cmd, wait) == pdTRUE) {
                 voice_handle(&cmd);
                 continue;
             }
@@ -535,6 +574,14 @@ static void voice_task(void *arg)
                 listen_stop();
                 continue;
             }
+            if (s_paused) {
+                /* A call owns the microphone. Keep the model and the capture as they are and
+                 * wait for the resume command (voice_pause also posts one). */
+                if (xQueueReceive(s_queue, &cmd, pdMS_TO_TICKS(20)) == pdTRUE) {
+                    voice_handle(&cmd);
+                }
+                continue;
+            }
             listen_block();
         }
     }
@@ -542,32 +589,72 @@ static void voice_task(void *arg)
 
 /* ---- public API ---- */
 
-void voice_start(void)
+/* Creates the service task and its queue once, on the first enable. Called from the shell task
+ * (the single writer of the setting), so no lock is needed for the `s_queue` check. */
+static bool service_create(void)
 {
     if (s_queue) {
-        return;
+        return true;
     }
-    s_queue = xQueueCreate(QUEUE_DEPTH, sizeof(voice_cmd_t));
-    if (!s_queue) {
+    QueueHandle_t queue = xQueueCreate(QUEUE_DEPTH, sizeof(voice_cmd_t));
+    if (!queue) {
         ESP_LOGE(TAG, "cannot create the command queue");
-        return;
+        return false;
     }
-    if (xTaskCreatePinnedToCore(voice_task, "voice", 4096, NULL, 2, &s_task, 0) != pdPASS) {
+    s_queue = queue;                            /* the task reads it immediately when it starts */
+    TaskHandle_t task = NULL;
+    if (xTaskCreatePinnedToCore(voice_task, "voice", 4096, NULL, 2, &task, 0) != pdPASS) {
         ESP_LOGE(TAG, "cannot create the task");
-        vQueueDelete(s_queue);
         s_queue = NULL;
-        s_task = NULL;
-        return;
+        vQueueDelete(queue);
+        return false;
     }
-    voice_set_enabled(os_setting_get(OS_SETTING_MIC, 1) != 0);
+    s_task = task;
+    ESP_LOGI(TAG, "service started");
+    return true;
 }
 
-/* Non-blocking: the service task owns starting/stopping the microphone and the model. */
+void voice_start(void)
+{
+    /* Seed audio.c's cached volume here, on the boot task (an internal stack): the playback path
+     * must not read NVS, because the assistant and playback tasks run on PSRAM stacks and an NVS
+     * read there trips the cache-disabled stack assert. Later changes arrive through
+     * os_setting_set() -> audio_set_volume(). This runs even when the service stays off. */
+    audio_set_volume((int)os_setting_get(OS_SETTING_VOLUME, OS_VOLUME_DEFAULT));
+    /* The initial state is mic && assistant. With either off nothing is created here: no task,
+     * no audio, no model; the first enable creates the service. */
+    voice_set_enabled(os_setting_get(OS_SETTING_MIC, 1) != 0 &&
+                      os_setting_get(OS_SETTING_ASSISTANT, 1) != 0);
+}
+
+/* Non-blocking: a call owns the capture. Nothing is freed — the model, the frontend and the I2S
+ * capture stay as they are, so the wake word is back the moment the call ends; only the reads
+ * stop (one block at most, ~10 ms, before the task sees the flag). */
+void voice_pause(bool paused)
+{
+    if (s_paused == paused) {
+        return;
+    }
+    s_paused = paused;
+    if (!s_queue) {
+        return;
+    }
+    const voice_cmd_t cmd = { .type = VOICE_CMD_PAUSE };
+    if (xQueueSend(s_queue, &cmd, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "command queue full");
+    }
+    ESP_LOGI(TAG, "%s", paused ? "paused (call)" : "resumed");
+}
+
+/* Non-blocking: the service task owns starting/stopping the microphone and the model. The task
+ * is created on the first enable; disabling before that only records the wanted state. */
 void voice_set_enabled(bool on)
 {
     s_want = on;
     if (!s_queue) {
-        return;
+        if (!on || !service_create()) {
+            return;
+        }
     }
     if (!on && s_state == VOICE_REPLAY) {
         s_abort_replay = true;
@@ -604,9 +691,10 @@ void voice_status(char *out, size_t n)
              s_log ? 1 : 0);
 }
 
-/* Queue a WAV replay (16 kHz mono 16-bit PCM). Returns after queueing; the log carries the
- * per-inference probabilities, the detections and the summary line. */
-esp_err_t voice_replay(const char *wav_path)
+/* Queue a WAV replay (16 kHz mono 16-bit PCM). `stop_word` runs the stop model with its manifest
+ * cutoff instead of the wake model (console: `voice replay <path> stop`). Returns after queueing;
+ * the log carries the per-inference probabilities, the detections and the summary line. */
+esp_err_t voice_replay(const char *wav_path, bool stop_word)
 {
     if (!wav_path || !wav_path[0]) {
         return ESP_ERR_INVALID_ARG;
@@ -618,7 +706,7 @@ esp_err_t voice_replay(const char *wav_path)
     if (!s_queue) {
         return ESP_ERR_INVALID_STATE;
     }
-    voice_cmd_t cmd = { .type = VOICE_CMD_REPLAY };
+    voice_cmd_t cmd = { .type = VOICE_CMD_REPLAY, .stop = stop_word };
     memcpy(cmd.path, wav_path, len + 1);
     if (xQueueSend(s_queue, &cmd, 0) != pdTRUE) {
         return ESP_ERR_NO_MEM;

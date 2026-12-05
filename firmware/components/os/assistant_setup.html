@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Ассистент — настройка</title>
+<style>
+  :root { --bg:#000; --card:#1c1c1e; --field:#2c2c2e; --text:#fff; --dim:#9a9aa2; --accent:#5e5ce6; --line:#38383a; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif; }
+  header { padding:26px 20px 10px; max-width:560px; margin:0 auto; }
+  h1 { margin:0; font-size:28px; letter-spacing:-.02em; }
+  header p { margin:6px 0 0; color:var(--dim); font-size:14px; }
+  main { max-width:560px; margin:0 auto; padding:8px 20px 40px; }
+  section { margin:18px 0 0; }
+  h2 { margin:0 0 8px 4px; font-size:12px; font-weight:600; letter-spacing:.08em; text-transform:uppercase; color:var(--dim); }
+  .card { background:var(--card); border-radius:14px; padding:14px; }
+  label { display:block; font-size:13px; color:var(--dim); margin:12px 0 5px; }
+  label:first-child { margin-top:0; }
+  input, select, textarea { width:100%; background:var(--field); color:var(--text); border:0; border-radius:10px; padding:11px 12px; font:inherit; }
+  input[type=range] { padding:0; height:32px; accent-color:var(--accent); }
+  .row { display:flex; align-items:center; gap:10px; }
+  .row output { min-width:42px; text-align:right; color:var(--dim); font-variant-numeric:tabular-nums; }
+  .hint { color:var(--dim); font-size:13px; margin:6px 2px 0; }
+  .warn { color:#ff9f0a; font-size:13px; margin:10px 2px 0; }
+  button { width:100%; border:0; border-radius:12px; padding:14px; font:600 16px/1.2 inherit; color:#fff; background:var(--accent); cursor:pointer; }
+  button:disabled { opacity:.45; cursor:default; }
+  button.secondary { background:var(--field); }
+  .actions { display:grid; gap:10px; margin-top:14px; }
+  .status { color:var(--dim); font-size:13px; margin:10px 4px 0; }
+  .ok { color:#30d158; }
+  .err { color:#ff453a; }
+  .gate { position:fixed; inset:0; background:rgba(0,0,0,.82); display:flex; align-items:center; justify-content:center; padding:24px; z-index:10; }
+  .gate[hidden] { display:none; }
+  .gate .card { width:100%; max-width:340px; }
+  .gate h2 { margin:0 0 6px; font-size:20px; text-transform:none; letter-spacing:0; color:var(--text); }
+  .gate p { margin:0 0 14px; color:var(--dim); font-size:14px; }
+  #pin { font-size:26px; letter-spacing:.35em; text-align:center; font-variant-numeric:tabular-nums; }
+  #gateMsg { color:#ff453a; font-size:13px; min-height:18px; margin:8px 0 0; }
+  .stopped { text-align:center; color:#30d158; padding:26px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Ассистент</h1>
+  <p>Настройка голосового режима Kvadra. Сервер работает, пока открыт экран «Ассистент» на устройстве.</p>
+</header>
+
+<div class="gate" id="gate">
+  <form class="card" id="gateForm">
+    <h2>PIN устройства</h2>
+    <p>Введите 6 цифр с экрана Kvadra.</p>
+    <input id="pin" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="off" required>
+    <div id="gateMsg"></div>
+    <div class="actions"><button type="submit">Войти</button></div>
+  </form>
+</div>
+
+<main id="main" hidden>
+  <section>
+    <h2>Relay</h2>
+    <div class="card">
+      <label for="relay_url">Адрес (wss://)</label>
+      <input id="relay_url" spellcheck="false" autocomplete="off" placeholder="wss://relay.example.com:8443/voice">
+      <label for="relay_key">Ключ relay</label>
+      <input id="relay_key" type="password" spellcheck="false" autocomplete="new-password" placeholder="не задан">
+      <label for="relay_cert">Сертификат relay (PEM)</label>
+      <textarea id="relay_cert" rows="6" maxlength="4096" spellcheck="false" autocomplete="off" placeholder="не задан"></textarea>
+      <p class="hint" id="relay_cert_hint">Самоподписанный сертификат relay: начинается с -----BEGIN CERTIFICATE-----.</p>
+      <p class="hint">Пустое поле ключа или сертификата не меняет сохранённое. Пустой адрес удаляет relay.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>ChatGPT</h2>
+    <div class="card">
+      <label for="cookie">Session cookie</label>
+      <input id="cookie" type="password" spellcheck="false" autocomplete="new-password" placeholder="не задан">
+      <p class="hint">Пустое поле не меняет сохранённый. Длина до 4 КБ.</p>
+      <p class="warn">Cookie даёт полный доступ к аккаунту. Безопаснее держать его на relay, а не на устройстве.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Голос</h2>
+    <div class="card">
+      <label for="voice">Голос</label>
+      <select id="voice">
+        <option value="cove">cove</option>
+        <option value="juniper">juniper</option>
+        <option value="maple">maple</option>
+        <option value="ember">ember</option>
+        <option value="breeze">breeze</option>
+        <option value="fathom">fathom</option>
+        <option value="glimmer">glimmer</option>
+        <option value="orbit">orbit</option>
+        <option value="vale">vale</option>
+        <option value="viola">Viola</option>
+        <option value="rio">Rio</option>
+        <option value="aube">Aube</option>
+        <option value="rivage">Rivage</option>
+        <option value="sonna">Sonna</option>
+        <option value="miko">Miko</option>
+        <option value="leher">Leher</option>
+        <option value="neer">Neer</option>
+        <option value="himari">Himari</option>
+        <option value="rindo">Rindō</option>
+        <option value="haetsal">Haetsal</option>
+        <option value="hanul">Hanul</option>
+        <option value="tinta">Tinta</option>
+        <option value="arrullo">Arrullo</option>
+        <option value="bubbie">Bubbie</option>
+      </select>
+      <label for="language">Язык</label>
+      <select id="language">
+        <option value="ru">Русский</option>
+        <option value="en">English</option>
+        <option value="auto">Авто</option>
+      </select>
+      <label for="barge_in">Перебивание голосом</label>
+      <div class="row"><input id="barge_in" type="range" min="0" max="100" step="1"><output id="barge_in_v"></output></div>
+      <p class="hint">Чувствительность перебивания по громкости: 0 — только по слову Stop.</p>
+      <label for="mic_gain_db">Усиление микрофона, дБ</label>
+      <div class="row"><input id="mic_gain_db" type="range" min="0" max="36" step="1"><output id="mic_gain_db_v"></output></div>
+      <label for="cutoff">Порог слова «Андромеда»</label>
+      <div class="row"><input id="cutoff" type="range" min="0" max="255" step="1"><output id="cutoff_v"></output></div>
+      <label for="volume">Громкость динамика</label>
+      <div class="row"><input id="volume" type="range" min="0" max="100" step="1"><output id="volume_v"></output></div>
+    </div>
+  </section>
+
+  <div class="actions">
+    <button id="save" type="button">Сохранить</button>
+    <button id="close" class="secondary" type="button">Остановить сервер</button>
+  </div>
+  <p class="status" id="status">Загрузка…</p>
+  <p class="status" id="msg"></p>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let pin = "";
+let poll = 0;
+let stopped = false;
+
+function gate(show, message) {
+  $("gate").hidden = !show;
+  $("main").hidden = show;
+  if (message !== undefined) $("gateMsg").textContent = message;
+  if (show) setTimeout(() => $("pin").focus(), 30);
+}
+
+async function api(path, opts) {
+  const o = Object.assign({}, opts || {});
+  o.headers = Object.assign({ "X-Setup-PIN": pin }, o.headers || {});
+  const r = await fetch(path, o);
+  if (r.status === 401) {
+    pin = "";
+    gate(true, "Неверный PIN");
+    throw new Error("pin");
+  }
+  const type = r.headers.get("content-type") || "";
+  const data = type.indexOf("json") >= 0 ? await r.json() : await r.text();
+  if (!r.ok) throw new Error((data && data.error) || ("HTTP " + r.status));
+  return data;
+}
+
+function bindRange(id) {
+  const el = $(id), out = $(id + "_v");
+  const sync = () => { out.textContent = el.value; };
+  el.addEventListener("input", sync);
+  sync();
+}
+
+function fill(c) {
+  $("relay_url").value = c.relay_url || "";
+  $("relay_key").value = "";
+  $("relay_key").placeholder = c.relay_key_set ? (c.relay_key || "задан") : "не задан";
+  $("relay_cert").value = "";
+  $("relay_cert").placeholder = c.relay_cert_set ? "задан — оставьте пустым, чтобы не менять" : "не задан";
+  $("relay_cert_hint").textContent = c.relay_cert_set
+    ? ("Текущий: " + (c.relay_cert_first || "-----BEGIN CERTIFICATE-----") + " …")
+    : "Самоподписанный сертификат relay: начинается с -----BEGIN CERTIFICATE-----.";
+  $("cookie").value = "";
+  $("cookie").placeholder = c.chatgpt_cookie_set ? (c.chatgpt_cookie || "задан") : "не задан";
+  const voice = $("voice");
+  let known = false;
+  for (const o of voice.options) if (o.value === c.voice) known = true;
+  if (!known) {
+    const o = document.createElement("option");
+    o.value = c.voice; o.textContent = c.voice;
+    voice.appendChild(o);
+  }
+  voice.value = c.voice;
+  $("language").value = c.language || "ru";
+  for (const k of ["barge_in", "mic_gain_db", "cutoff", "volume"]) {
+    $(k).value = c[k];
+    $(k + "_v").textContent = c[k];
+  }
+}
+
+async function loadConfig() {
+  fill(await api("/api/config"));
+}
+
+async function loadStatus() {
+  if (stopped) return;
+  try {
+    const s = await api("/api/status");
+    const wifi = s.wifi ? ("Wi-Fi " + s.wifi_ip) : "Wi-Fi не подключён";
+    const relay = s.relay_ok === true ? "relay доступен" : s.relay_ok === false ? "relay недоступен" : "relay не проверен";
+    $("status").textContent = wifi + " · " + relay + " · порог " + s.cutoff;
+    $("status").className = s.wifi ? "status ok" : "status err";
+  } catch (e) {
+    if (String(e.message) !== "pin") $("status").textContent = "Сервер не отвечает: " + e.message;
+  }
+}
+
+async function save() {
+  if (stopped) return;
+  const data = {
+    relay_url: $("relay_url").value.trim(),
+    voice: $("voice").value,
+    language: $("language").value,
+    barge_in: Number($("barge_in").value),
+    mic_gain_db: Number($("mic_gain_db").value),
+    cutoff: Number($("cutoff").value),
+    volume: Number($("volume").value)
+  };
+  if ($("relay_key").value) data.relay_key = $("relay_key").value;
+  if ($("relay_cert").value.trim()) data.relay_cert = $("relay_cert").value;
+  if ($("cookie").value) data.chatgpt_cookie = $("cookie").value;
+  $("msg").textContent = "Сохранение…";
+  $("msg").className = "status";
+  $("save").disabled = true;
+  try {
+    await api("/api/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data)
+    });
+    $("msg").textContent = "Сохранено";
+    $("msg").className = "status ok";
+    await loadConfig();
+    await loadStatus();
+  } catch (e) {
+    if (String(e.message) !== "pin") {
+      $("msg").textContent = "Не сохранено: " + e.message;
+      $("msg").className = "status err";
+    }
+  } finally {
+    $("save").disabled = false;
+  }
+}
+
+async function closeServer() {
+  $("close").disabled = true;
+  try {
+    await api("/api/close", { method: "POST" });
+    stopped = true;
+    clearInterval(poll);
+    $("main").innerHTML = '<p class="stopped">Сервер остановлен. Страницу можно закрыть.</p>';
+  } catch (e) {
+    if (String(e.message) !== "pin") {
+      $("msg").textContent = "Не остановлен: " + e.message;
+      $("msg").className = "status err";
+      $("close").disabled = false;
+    }
+  }
+}
+
+async function boot() {
+  $("main").hidden = false;
+  try {
+    await loadConfig();
+    await loadStatus();
+    if (!poll) poll = setInterval(loadStatus, 4000);
+  } catch (e) {
+    if (String(e.message) !== "pin") {
+      $("msg").textContent = "Ошибка: " + e.message;
+      $("msg").className = "status err";
+    }
+  }
+}
+
+$("gateForm").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const v = $("pin").value.trim();
+  if (!/^[0-9]{6}$/.test(v)) {
+    $("gateMsg").textContent = "Нужно 6 цифр";
+    return;
+  }
+  pin = v;
+  $("gateMsg").textContent = "";
+  gate(false);
+  boot();
+});
+
+for (const id of ["barge_in", "mic_gain_db", "cutoff", "volume"]) bindRange(id);
+$("save").addEventListener("click", save);
+$("close").addEventListener("click", closeServer);
+gate(true, "");
+</script>
+</body>
+</html>

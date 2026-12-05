@@ -332,6 +332,7 @@ static void free_subtree(os_node_t *n)
     if (n->kind == NODE_GROUP) {
         pager_forget(n);
         slider_forget(n);
+        wheel_forget(n);
         scroll_forget(n);
         chart_forget(n);
     }

@@ -39,7 +39,7 @@
 #define EYE_COLOR       OS_COLOR_TEXT
 #define CHAIN_MAX_WAIT  120                         /* frames to wait for the foreground */
 
-enum { MODE_IDLE, MODE_APPEAR, MODE_PERK };
+enum { MODE_IDLE, MODE_APPEAR, MODE_PERK, MODE_SPEAK };
 
 /* Face size in percent of full: ease-out with a small overshoot, then the perk-up pulse. */
 static const uint8_t APPEAR_PCT[] = { 55, 63, 71, 78, 85, 90, 95, 98, 100, 102, 103, 102, 101, 100, 100 };
@@ -55,6 +55,7 @@ static struct {
     os_node_t *eye_rect[2];
     os_node_t *lid_top[2], *lid_bot[2];
     os_node_t *mouth;
+    os_node_t *caption;
     int base_x[2], base_y;
     int mode, step, wait;
     bool chain, in_tick, fg_seen;
@@ -62,7 +63,17 @@ static struct {
     bool want_perk;             /* a wake word asked for the perk-up */
     int blink_in, drift_in;     /* seconds until the next one */
     uint32_t rng;
+    /* Voice session (assistant.c) reactions */
+    int ast;                    /* last os_assist_state_t */
+    bool assist_ok;             /* the relay session started (configured) */
+    bool sleepy;                /* connecting: the upper lids cover half the eyes */
+    bool eyes_up;               /* thinking: the eyes drift up */
+    bool want_speak;            /* speaking: start the mouth loop after the current animation */
+    int quit_in;                /* seconds until os_app_quit (ended/error), 0 = none */
 } s;
+
+/* Mouth loop while speaking: 16 frames at ~60 fps is ~3.75 Hz; 35 +- 9 px is 26..44 px high. */
+static const int8_t MOUTH_WAVE[16] = { 0, 3, 6, 8, 9, 8, 6, 3, 0, -3, -6, -8, -9, -8, -6, -3 };
 
 /* Local LCG: the app pulls no libc rand and no extra component for the drift. */
 static uint32_t rnd(void)
@@ -97,6 +108,14 @@ static void apply_shape(int pct)
     const int mh = (MOUTH_H * pct + 50) / 100;
     os_node_set_size(s.mouth, mw, mh);
     os_node_set_pos(s.mouth, MOUTH_CX - mw / 2, MOUTH_CY - mh / 2);
+    /* Connecting: the upper curtain covers half the eye. Re-applied here so the spring-in and
+     * the perk-up do not open the eyes while the session is still connecting. */
+    if (s.sleepy) {
+        for (int i = 0; i < 2; i++) {
+            os_node_set_size(s.lid_top[i], w, h / 2);
+            os_node_set_pos(s.lid_top[i], rx, ry);
+        }
+    }
 }
 
 /* ---- eyelids ---- */
@@ -106,6 +125,7 @@ static void blink_open_done(os_node_t *node, void *ctx)
     (void)node;
     (void)ctx;
     s.blink = false;
+    apply_shape(100);               /* restores the sleepy lids after a blink that raced a state */
 }
 
 static void blink_close_done(os_node_t *node, void *ctx)
@@ -131,6 +151,121 @@ static void drift_eyes(void)
 {
     for (int i = 0; i < 2; i++) {
         os_node_animate_pos(s.eye[i], s.base_x[i] + rnd_off(), s.base_y + rnd_off(), NULL, NULL);
+    }
+}
+
+/* ---- voice session reactions (assistant.c → OS_EVT_ASSISTANT) ---- */
+
+static void chain_start(void);
+
+static void caption_set(const char *text)
+{
+    if (s.caption) {
+        os_node_set_text(s.caption, text);
+    }
+}
+
+/* Mouth height 26..44 px, centred where the smile was */
+static void mouth_set(int h)
+{
+    os_node_set_size(s.mouth, MOUTH_W, h);
+    os_node_set_pos(s.mouth, MOUTH_CX - MOUTH_W / 2, MOUTH_CY - h / 2);
+}
+
+/* Connecting: the upper lids cover half of each eye. Only while no spring animation runs;
+ * apply_shape() keeps the lids like this for the rest of the animation. */
+static void set_sleepy(bool on)
+{
+    if (s.sleepy == on) {
+        return;
+    }
+    s.sleepy = on;
+    if (s.mode == MODE_IDLE && !s.blink) {
+        apply_shape(100);
+    }
+}
+
+/* Thinking: the eyes drift up from their rest position (and back) */
+static void set_eyes_up(bool on)
+{
+    if (s.eyes_up == on) {
+        return;
+    }
+    s.eyes_up = on;
+    for (int i = 0; i < 2; i++) {
+        os_node_animate_pos(s.eye[i], s.base_x[i], s.base_y + (on ? -14 : 0), NULL, NULL);
+    }
+}
+
+static void stop_speaking_face(void)
+{
+    s.want_speak = false;
+    if (s.mode == MODE_SPEAK) {
+        s.mode = MODE_IDLE;
+    }
+    mouth_set(MOUTH_H);
+}
+
+static const char *error_caption(const char *code)
+{
+    if (!strcmp(code, "network")) {
+        return "Нет связи с relay";
+    }
+    if (!strcmp(code, "auth")) {
+        return "Войдите в ChatGPT заново";
+    }
+    if (!strcmp(code, "quota")) {
+        return "Закончился лимит ChatGPT";
+    }
+    return "Ошибка ассистента";
+}
+
+static void assistant_face(int state, const char *code)
+{
+    s.ast = state;
+    switch (state) {
+    case OS_ASSIST_CONNECTING:
+        set_sleepy(true);
+        set_eyes_up(false);
+        stop_speaking_face();
+        caption_set("Подключаюсь…");
+        break;
+    case OS_ASSIST_LISTENING:
+        set_sleepy(false);
+        set_eyes_up(false);
+        stop_speaking_face();
+        s.quiet_s = 0;
+        caption_set("Слушаю…");
+        break;
+    case OS_ASSIST_THINKING:
+        set_sleepy(false);
+        set_eyes_up(true);
+        stop_speaking_face();
+        caption_set("Думаю…");
+        break;
+    case OS_ASSIST_SPEAKING:
+        set_sleepy(false);
+        set_eyes_up(false);
+        caption_set("Говорю…");
+        s.want_speak = true;
+        chain_start();
+        break;
+    case OS_ASSIST_ENDED:
+        set_sleepy(false);
+        set_eyes_up(false);
+        stop_speaking_face();
+        caption_set("Готово");
+        s.quit_in = 2;              /* the session is over: leave after a beat */
+        break;
+    case OS_ASSIST_ERROR:
+        set_sleepy(false);
+        set_eyes_up(false);
+        stop_speaking_face();
+        caption_set(error_caption(code));
+        s.quit_in = 3;
+        break;
+    default:
+        break;
     }
 }
 
@@ -170,7 +305,23 @@ static bool tick_step(void)
             s.mode = MODE_IDLE;
             break;
 
+        case MODE_SPEAK:
+            if (s.ast != OS_ASSIST_SPEAKING) {
+                mouth_set(MOUTH_H);
+                s.mode = MODE_IDLE;
+                break;
+            }
+            s.step = (s.step + 1) & 15;
+            mouth_set(35 + MOUTH_WAVE[s.step]);
+            return true;
+
         default:
+            if (s.want_speak) {
+                s.want_speak = false;
+                s.step = 0;
+                s.mode = MODE_SPEAK;
+                break;                  /* re-enter: the speak case draws the first frame */
+            }
             if (!s.want_perk) {
                 return false;
             }
@@ -254,8 +405,8 @@ static void create(os_node_t *root)
 
     s.mouth = os_node_rect(root, MOUTH_CX - MOUTH_W / 2, MOUTH_CY - MOUTH_H / 2, MOUTH_W, MOUTH_H,
                            MOUTH_H / 2, EYE_COLOR);
-    os_node_text(root, MOUTH_CX, CAPTION_Y, OS_FONT_BODY, OS_ALIGN_CENTER, OS_COLOR_SECONDARY,
-                 "Слушаю…");
+    s.caption = os_node_text(root, MOUTH_CX, CAPTION_Y, OS_FONT_BODY, OS_ALIGN_CENTER,
+                             OS_COLOR_SECONDARY, "Слушаю…");
 
     s.rng = 0x9E3779B9u;
     s.mode = MODE_APPEAR;
@@ -264,19 +415,38 @@ static void create(os_node_t *root)
     s.fg_seen = false;
     s.blink = false;
     s.want_perk = false;
+    s.want_speak = false;
+    s.sleepy = false;
+    s.eyes_up = false;
+    s.quit_in = 0;
     s.blink_in = 3 + (int)(rnd() % 3u);     /* 3..5 s */
     s.drift_in = 1 + (int)(rnd() % 2u);     /* 1..2 s */
     apply_shape(APPEAR_PCT[0]);
     chain_start();
+
+    /* Open on the wake word: start the relay session. Without a relay the face keeps the old
+     * behaviour (a tap-to-talk screen that closes after QUIET_CLOSE_S quiet seconds). */
+    s.assist_ok = assistant_start() == ESP_OK;
+    const int ast = assistant_state();
+    if (ast != OS_ASSIST_IDLE) {
+        assistant_face(ast, "internal");
+    } else if (s.assist_ok) {
+        assistant_face(OS_ASSIST_CONNECTING, NULL);
+    }
 }
 
 static void destroy(void)
 {
+    assistant_stop();
     memset(&s, 0, sizeof(s));
 }
 
 static void event(const os_event_t *e)
 {
+    if (e->id == OS_EVT_ASSISTANT) {
+        assistant_face(e->value, e->key);
+        return;
+    }
     if (e->id == OS_EVT_VOICE_ACTIVITY) {
         s.quiet_s = 0;
         return;
@@ -293,12 +463,21 @@ static void event(const os_event_t *e)
     if (e->id != OS_EVT_TIME_TICK) {
         return;
     }
+    /* Ended/error captions stay for a moment, then the assistant leaves (also from the back) */
+    if (s.quit_in > 0 && --s.quit_in == 0) {
+        s.quit_in = 0;
+        os_app_quit("andromeda");
+        return;
+    }
     if (os_app_foreground() != &app_andromeda) {
         s.quiet_s = 0;
         return;                             /* paused in the background */
     }
-    /* Nobody speaks: leave, and be gone from the switcher too */
-    if (++s.quiet_s >= QUIET_CLOSE_S) {
+    /* Nobody speaks: leave, and be gone from the switcher too. With a live session only the
+     * listening state counts — connecting, thinking and a speaking answer are not silence. */
+    if (s.assist_ok && assistant_state() != OS_ASSIST_LISTENING) {
+        s.quiet_s = 0;
+    } else if (++s.quiet_s >= QUIET_CLOSE_S) {
         s.quiet_s = 0;
         os_app_quit("andromeda");
         return;
@@ -306,9 +485,11 @@ static void event(const os_event_t *e)
 
     if (s.drift_in > 0 && --s.drift_in == 0) {
         s.drift_in = 1 + (int)(rnd() % 2u);
-        drift_eyes();
+        if (!s.eyes_up) {
+            drift_eyes();
+        }
     }
-    if (s.blink || s.mode != MODE_IDLE) {
+    if (s.blink || s.mode != MODE_IDLE || s.sleepy) {
         return;
     }
     if (s.blink_in > 0 && --s.blink_in == 0) {

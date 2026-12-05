@@ -41,6 +41,14 @@ enum { WIFI_D_SSID, WIFI_D_IP, WIFI_D_SIGNAL, WIFI_D_MAC, WIFI_D_LINES };
 #define CHART_CARD_H    (CHART_TOP + CHART_CAPTION + CHART_GAP + CHART_H + CHART_BOTTOM)
 #define CHART_GAP_Y     20
 
+/* Экран «Ассистент»: карточка адреса и PIN, пока сервер настройки запущен */
+#define ASSIST_CARD_H   254
+#define ASSIST_ROWS     3               /* Состояние: Relay, ChatGPT, Сертификат — one rounded group */
+/* Переключатель и его пояснение сверху, затем состояние и настройка с компьютера */
+#define ASSIST_Y        KIT_CONTENT_Y
+#define ASSIST_FOOTER_H 72              /* two-line footer + the gap the next caption needs */
+#define ASSIST_STATE_Y  (ASSIST_Y + KIT_ROW_H + ASSIST_FOOTER_H + KIT_SECTION_GAP)
+
 enum { SYS_FPS, SYS_RAM, SYS_PSRAM, SYS_STORAGE, SYS_BATTERY, SYS_FIRMWARE, SYS_UPTIME, SYS_LINES };
 
 /* iOS settings plaque colours (exact in RGB565) */
@@ -59,9 +67,9 @@ static const struct {
 static struct {
     kit_nav_t nav;
     /* list values */
-    os_node_t *wifi_value, *bt_value;
+    os_node_t *wifi_value, *bt_value, *assist_value;
     /* open subscreens (NULL when closed) */
-    kit_switch_t wifi, bt, mic, aod;
+    kit_switch_t wifi, bt, mic, aod, assist;
     os_node_t *bright, *volume, *autolock_value;
     os_node_t *check[AUTOLOCK_N];
     /* Wi-Fi screen (pointers are NULL while it is not open) */
@@ -86,6 +94,10 @@ static struct {
     os_node_t *sys_values[SYS_LINES];
     os_node_t *sys_ram_caption, *sys_psram_caption;
     os_node_t *sys_ram_chart, *sys_psram_chart;
+    /* «Ассистент» screen (NULL when it is not open) */
+    os_node_t *assist_page, *assist_body;
+    bool assist_running, assist_error;
+    char assist_url[64], assist_pin[8];
 } s;
 
 static const char *autolock_name(void)
@@ -158,9 +170,11 @@ static void refresh(void)
     }
     os_node_set_text(s.wifi_value, value);
     os_node_set_text(s.bt_value, bt ? "Вкл." : "Выкл.");
+    os_node_set_text(s.assist_value, os_setting_get(OS_SETTING_ASSISTANT, 1) ? "Вкл." : "Выкл.");
     kit_switch_set(&s.wifi, wifi, Y0);
     kit_switch_set(&s.bt, bt, Y0);
     kit_switch_set(&s.mic, os_setting_get(OS_SETTING_MIC, 1), ROW(1));
+    kit_switch_set(&s.assist, os_setting_get(OS_SETTING_ASSISTANT, 1), ASSIST_Y);
     kit_switch_set(&s.aod, os_setting_get(OS_SETTING_AOD, 1), AOD_Y);
     os_slider_set(s.bright, os_setting_get(OS_SETTING_BRIGHTNESS, OS_BRIGHTNESS_DEFAULT));
     os_slider_set(s.volume, os_setting_get(OS_SETTING_VOLUME, OS_VOLUME_DEFAULT));
@@ -236,7 +250,8 @@ static void switch_tap(os_node_t *node, void *ctx)
 {
     (void)node;
     const char *key = ctx;
-    os_setting_set(key, !os_setting_get(key, !strcmp(key, OS_SETTING_MIC) || !strcmp(key, OS_SETTING_AOD)));
+    os_setting_set(key, !os_setting_get(key, !strcmp(key, OS_SETTING_MIC) || !strcmp(key, OS_SETTING_AOD) ||
+                                              !strcmp(key, OS_SETTING_ASSISTANT)));
 }
 
 /* Whole row is the tap target, like iOS */
@@ -669,6 +684,139 @@ static void open_bt(os_node_t *node, void *ctx)
     refresh();
 }
 
+/* ---- Ассистент ---- */
+
+static void assistant_rebuild(void);
+
+static bool assist_online(void)
+{
+    os_wifi_status_t st;
+    os_wifi_get_status(&st);
+    return os_setting_get(OS_SETTING_WIFI, 0) && st.state == OS_WIFI_CONNECTED && st.ip[0];
+}
+
+static void assistant_start_tap(os_node_t *node, void *ctx)
+{
+    (void)node;
+    (void)ctx;
+    s.assist_error = false;
+    if (assist_setup_start(s.assist_url, s.assist_pin) != ESP_OK) {
+        s.assist_url[0] = s.assist_pin[0] = '\0';
+        s.assist_running = false;
+        s.assist_error = true;
+    } else {
+        s.assist_running = true;
+    }
+    assistant_rebuild();
+}
+
+static void assistant_stop_tap(os_node_t *node, void *ctx)
+{
+    (void)node;
+    (void)ctx;
+    assist_setup_stop();
+    s.assist_running = false;
+    s.assist_error = false;
+    assistant_rebuild();
+}
+
+/* The whole body is rebuilt: idle (state rows, the big button) or running (address and PIN) */
+static void assistant_rebuild(void)
+{
+    if (!s.assist_page) {
+        return;
+    }
+    if (s.assist_body) {
+        os_node_destroy(s.assist_body);
+        s.assist_body = NULL;
+    }
+    s.assist = (kit_switch_t){ 0 };     /* its nodes live in the body that was just destroyed */
+    os_node_t *page = s.assist_body = os_node_group(s.assist_page, 0, 0);
+    if (s.assist_running && !assist_setup_running()) {
+        s.assist_running = false;       /* the idle timer stopped it while the screen was open */
+    }
+
+    if (s.assist_running) {
+        os_node_rect(page, KIT_MARGIN, Y0, OS_SCREEN_W - 2 * KIT_MARGIN, ASSIST_CARD_H, OS_RADIUS_M, KIT_GROUP);
+        os_node_text(page, KIT_MARGIN + KIT_INSET, Y0 + 10, OS_FONT_CAPTION, OS_ALIGN_LEFT, KIT_SECONDARY, "АДРЕС");
+        os_node_t *stop = os_node_rect(page, OS_SCREEN_W - KIT_MARGIN - 160, Y0 + 4, 160, 56, 0, KIT_GROUP);
+        os_node_set_opacity(stop, 0);
+        os_node_on_tap(stop, assistant_stop_tap, NULL);
+        os_node_text(page, OS_SCREEN_W - KIT_MARGIN - KIT_INSET, Y0 + 14, OS_FONT_CAPTION, OS_ALIGN_RIGHT, KIT_ACCENT,
+                     "Остановить");
+        char url[TEXT_MAX];
+        fit_text(url, sizeof(url), s.assist_url, OS_FONT_BODY, OS_SCREEN_W - 2 * KIT_MARGIN - 2 * KIT_INSET);
+        os_node_text(page, OS_SCREEN_W / 2, Y0 + 40, OS_FONT_BODY, OS_ALIGN_CENTER, KIT_TEXT, url);
+        kit_footer(page, Y0 + 64, "Откройте адрес в браузере", "в той же сети.");
+        os_node_rect(page, KIT_MARGIN + KIT_INSET, Y0 + 136, OS_SCREEN_W - 2 * KIT_MARGIN - 2 * KIT_INSET, 1, 0,
+                     OS_COLOR_SEPARATOR);
+        os_node_text(page, KIT_MARGIN + KIT_INSET, Y0 + 144, OS_FONT_CAPTION, OS_ALIGN_LEFT, KIT_SECONDARY, "PIN");
+        os_node_text(page, OS_SCREEN_W / 2, Y0 + 172, OS_FONT_LARGE, OS_ALIGN_CENTER, KIT_ACCENT, s.assist_pin);
+        return;
+    }
+
+    kit_group(page, ASSIST_Y, 1);
+    switch_row(page, ASSIST_Y, "Ассистент", &s.assist, OS_SETTING_ASSISTANT);
+    kit_switch_set(&s.assist, os_setting_get(OS_SETTING_ASSISTANT, 1), ASSIST_Y);
+    if (os_setting_get(OS_SETTING_MIC, 1)) {
+        kit_footer(page, ASSIST_Y + KIT_ROW_H, "Слушает «Андромеда», пока", "включён микрофон.");
+    } else {
+        kit_footer(page, ASSIST_Y + KIT_ROW_H, "Микрофон выключен.", NULL);
+    }
+
+    kit_caption(page, ASSIST_STATE_Y, "СОСТОЯНИЕ");
+    kit_group(page, ASSIST_STATE_Y, ASSIST_ROWS);
+    kit_value_row(page, ASSIST_STATE_Y, "Relay", assist_cfg_get_str("relay_url", NULL, 0) ? "Настроен" : "Не настроен");
+    kit_value_row(page, ASSIST_STATE_Y + KIT_ROW_H, "ChatGPT",
+                  assist_cfg_get_str("chatgpt_cookie", NULL, 0) ? "Настроен" : "Не настроен");
+    kit_value_row(page, ASSIST_STATE_Y + 2 * KIT_ROW_H, "Сертификат",
+                  assist_cfg_get_str("relay_cert", NULL, 0) ? "Задан" : "Нет");
+    if (!assist_online()) {
+        kit_footer(page, ASSIST_STATE_Y + ASSIST_ROWS * KIT_ROW_H, "Подключите Wi-Fi, чтобы настроить",
+                   "ассистента с компьютера.");
+        return;
+    }
+    const int setup_y = ASSIST_STATE_Y + ASSIST_ROWS * KIT_ROW_H + KIT_SECTION_GAP;
+    kit_caption(page, setup_y, "НАСТРОЙКА С КОМПЬЮТЕРА");
+    os_node_t *button = os_node_rect(page, KIT_MARGIN, setup_y, OS_SCREEN_W - 2 * KIT_MARGIN, KIT_ROW_H, OS_RADIUS_M,
+                                     KIT_ACCENT);
+    os_node_on_tap(button, assistant_start_tap, NULL);
+    os_node_text(page, OS_SCREEN_W / 2, KIT_CENTER(OS_FONT_HEADLINE, setup_y, KIT_ROW_H), OS_FONT_HEADLINE,
+                 OS_ALIGN_CENTER, KIT_TEXT, "Настроить с компьютера");
+    if (s.assist_error) {
+        kit_footer(page, setup_y + KIT_ROW_H, "Не удалось запустить сервер.", "Проверьте Wi-Fi и свободную память.");
+    } else {
+        kit_footer(page, setup_y + KIT_ROW_H, "Откройте адрес в браузере", "в той же сети.");
+    }
+}
+
+static void assistant_closed(void)
+{
+    assist_setup_stop();
+    s.assist_page = s.assist_body = NULL;
+    s.assist = (kit_switch_t){ 0 };
+    s.assist_running = s.assist_error = false;
+    s.assist_url[0] = s.assist_pin[0] = '\0';
+}
+
+static void open_assistant(os_node_t *node, void *ctx)
+{
+    (void)node;
+    (void)ctx;
+    os_node_t *page = kit_nav_push(&s.nav, "Ассистент", assistant_closed);
+    if (!page) {
+        return;
+    }
+    s.assist_page = page;
+    s.assist_error = false;
+    s.assist_url[0] = s.assist_pin[0] = '\0';
+    s.assist_running = assist_setup_running();
+    if (s.assist_running && assist_setup_start(s.assist_url, s.assist_pin) != ESP_OK) {
+        s.assist_running = false;
+    }
+    assistant_rebuild();
+}
+
 static void autolock_closed(void)
 {
     memset(s.check, 0, sizeof(s.check));
@@ -807,18 +955,22 @@ static void create(os_node_t *root)
     s.wifi_value = kit_nav_row(page, y1, OS_ICON_ROW_WIFI, PLAQUE_BLUE, "Wi-Fi", "", open_wifi, NULL);
     s.bt_value = kit_nav_row(page, y1 + KIT_ROW_H, OS_ICON_ROW_BT, PLAQUE_BLUE, "Bluetooth", "", open_bt, NULL);
     const int y2 = y1 + 2 * KIT_ROW_H + OS_SPACE_L;
-    kit_group(page, y2, 2);
-    kit_nav_row(page, y2, OS_ICON_ROW_DISPLAY, PLAQUE_INDIGO, "Экран", "", open_display, NULL);
-    kit_nav_row(page, y2 + KIT_ROW_H, OS_ICON_ROW_SOUND, PLAQUE_RED, "Звук", "", open_sound, NULL);
-    const int y3 = y2 + 2 * KIT_ROW_H + OS_SPACE_L;
+    kit_group(page, y2, 1);
+    s.assist_value = kit_nav_row(page, y2, OS_ICON_MIC, PLAQUE_INDIGO, "Ассистент", "", open_assistant, NULL);
+    const int y3 = y2 + KIT_ROW_H + OS_SPACE_L;
     kit_group(page, y3, 2);
-    kit_nav_row(page, y3, OS_ICON_ROW_INFO, PLAQUE_INDIGO, "Система", "", open_system, NULL);
-    kit_nav_row(page, y3 + KIT_ROW_H, OS_ICON_ROW_INFO, PLAQUE_GREY, "Об устройстве", "", open_about, NULL);
+    kit_nav_row(page, y3, OS_ICON_ROW_DISPLAY, PLAQUE_INDIGO, "Экран", "", open_display, NULL);
+    kit_nav_row(page, y3 + KIT_ROW_H, OS_ICON_ROW_SOUND, PLAQUE_RED, "Звук", "", open_sound, NULL);
+    const int y4 = y3 + 2 * KIT_ROW_H + OS_SPACE_L;
+    kit_group(page, y4, 2);
+    kit_nav_row(page, y4, OS_ICON_ROW_INFO, PLAQUE_INDIGO, "Система", "", open_system, NULL);
+    kit_nav_row(page, y4 + KIT_ROW_H, OS_ICON_ROW_INFO, PLAQUE_GREY, "Об устройстве", "", open_about, NULL);
     refresh();
 }
 
 static void destroy(void)
 {
+    assist_setup_stop();
     memset(&s, 0, sizeof(s));
 }
 
@@ -840,6 +992,15 @@ static void wifi_tick(void)
     if (!s.wifi_scanning && --s.wifi_scan_in <= 0) {
         wifi_start_scan();
         wifi_rebuild();
+    }
+}
+
+/* Once per second while the «Ассистент» screen is open: the server may have stopped by itself */
+static void assistant_tick(void)
+{
+    if (s.assist_page && s.assist_running && !assist_setup_running()) {
+        s.assist_running = false;
+        assistant_rebuild();
     }
 }
 
@@ -883,6 +1044,9 @@ static void event(const os_event_t *e)
 {
     if (e->id == OS_EVT_SETTING_CHANGED) {
         refresh();
+        if (s.assist_page && (!strcmp(e->key, OS_SETTING_MIC) || !strcmp(e->key, OS_SETTING_ASSISTANT))) {
+            assistant_rebuild();        /* the footer text and the switch state follow the setting */
+        }
         if (s.wifi_page && !strcmp(e->key, OS_SETTING_WIFI)) {
             if (e->value) {
                 wifi_start_scan();
@@ -906,6 +1070,7 @@ static void event(const os_event_t *e)
         refresh_system();
         wifi_tick();
         bt_tick();
+        assistant_tick();
     } else if (e->id == OS_EVT_WIFI) {
         refresh();
         if (s.wifi_page) {
@@ -916,6 +1081,13 @@ static void event(const os_event_t *e)
                 snprintf(s.wifi_error_ssid, sizeof(s.wifi_error_ssid), "%s", st.ssid);
             }
             wifi_rebuild();
+        }
+        if (s.assist_page) {
+            if (s.assist_running && !assist_online()) {
+                assist_setup_stop();
+                s.assist_running = false;
+            }
+            assistant_rebuild();
         }
         if (s.wifi_detail_values[WIFI_D_SSID]) {
             wifi_detail_refresh();

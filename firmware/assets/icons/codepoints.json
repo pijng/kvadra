@@ -1,5 +1,6 @@
 {
  "bold": {
+  "alarm": 57350,
   "arrow-clockwise": 57398,
   "arrow-fat-up": 58670,
   "backspace": 57518,
@@ -30,6 +31,7 @@
   "squares-four": 58468,
   "sun": 58482,
   "sun-dim": 58484,
+  "trash": 58534,
   "wifi-high": 58602,
   "wifi-low": 58604,
   "wifi-medium": 58606,
@@ -41,6 +43,7 @@
   "caret-left": 57656,
   "caret-right": 57658,
   "check": 57730,
+  "clock": 57754,
   "cpu": 58896,
   "device-mobile": 57824,
   "gear-six": 57970,
@@ -62,6 +65,7 @@
   "x": 58614
  },
  "regular": {
+  "alarm": 57350,
   "arrow-clockwise": 57398,
   "bluetooth": 57562,
   "caret-left": 57656,

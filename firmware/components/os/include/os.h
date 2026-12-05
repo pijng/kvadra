@@ -84,6 +84,9 @@ typedef enum {
     OS_EVT_WAKE_WORD,           /* wake word heard: value = averaged probability 0..255, key = the
                                    configured model's key ("andromeda"). The system opens the
                                    assistant app ("andromeda") */
+    OS_EVT_ALARM,               /* alarm state: value = alarm id, key = "fired"|"snoozed"|"stopped" */
+    OS_EVT_ASSISTANT,           /* the voice session changed state: value = os_assist_state_t,
+                                   key = error code while ERROR ("auth"|"quota"|"network"|"internal") */
 } os_event_id_t;
 
 #define OS_BATTERY_CHARGING 0x100
@@ -107,6 +110,7 @@ void os_publish(const os_event_t *event);
 #define OS_SETTING_VOLUME       "volume"    /* 0..100, default OS_VOLUME_DEFAULT */
 #define OS_VOLUME_DEFAULT       60
 #define OS_SETTING_MIC          "mic"       /* 0/1: microphone allowed, default 1 */
+#define OS_SETTING_ASSISTANT    "assistant" /* 0/1: voice assistant (wake word listening + calls), default 1 */
 #define OS_SETTING_AUTOLOCK     "autolock"  /* seconds until the screen locks, 0 = never; default 60 */
 #define OS_AUTOLOCK_DEFAULT     60
 #define OS_SETTING_TZ           "tz"        /* minutes east of UTC, default OS_TZ_DEFAULT (Moscow) */
@@ -116,6 +120,31 @@ void os_publish(const os_event_t *event);
 int32_t os_setting_get(const char *key, int32_t def);
 /* Stores the value; publishes OS_EVT_SETTING_CHANGED when it changed */
 esp_err_t os_setting_set(const char *key, int32_t value);
+
+/* ---- assistant (assistant_setup.c): NVS namespace "assist" ---- */
+
+/* A stored string value ("relay_url", "relay_key", "relay_cert", "chatgpt_cookie", "voice", "language");
+ * out may be NULL to test whether it is set. False when absent (or it does not fit cap). */
+bool assist_cfg_get_str(const char *key, char *out, size_t cap);
+/* A stored integer ("barge_in" 0..100, "mic_gain_db" 0..36, "cutoff" 0..255), or def. */
+int assist_cfg_get_int(const char *key, int def);
+
+typedef enum { OS_ASSIST_IDLE = 0, OS_ASSIST_CONNECTING, OS_ASSIST_LISTENING, OS_ASSIST_THINKING,
+               OS_ASSIST_SPEAKING, OS_ASSIST_ENDED, OS_ASSIST_ERROR } os_assist_state_t;
+/* Relay voice session (os/assistant.c): ESP_ERR_INVALID_STATE at once when relay_url is unset or
+ * relay_key/relay_cert are missing. Returns immediately: the service task connects and publishes
+ * states as OS_EVT_ASSISTANT; a start during a teardown is queued, not waited for. */
+esp_err_t assistant_start(void);
+/* Returns at once: the service task sends "end", plays the hangup cue, tears down and publishes
+ * OS_EVT_ASSISTANT idle. */
+void assistant_stop(void);
+int assistant_state(void);
+
+/* The local setup page (port 8080 over the Wi-Fi station), live until assist_setup_stop() or
+ * 10 minutes without requests. url_out gets "http://<ip>:8080/", pin_out the 6-digit PIN. */
+esp_err_t assist_setup_start(char url_out[64], char pin_out[8]);
+void assist_setup_stop(void);
+bool assist_setup_running(void);
 
 /* ---- UI nodes ---- */
 
@@ -307,6 +336,50 @@ size_t os_bt_scan_results(os_bt_device_t *out, size_t max);
 /* This device's Bluetooth address as text, "" when Bluetooth is off */
 void os_bt_get_address(char out[18]);
 
+/* ---- value wheel (os/wheel.c) ---- */
+
+typedef void (*os_wheel_cb_t)(os_node_t *wheel, int value, void *ctx);
+
+/* Value wheel, iOS picker style: a w x h viewport (h an odd multiple of the 44 px row, e.g.
+ * 5 x 44 = 220), the selected value on a light rounded band, two values visible above and
+ * below. The finger drags the column 1:1 with momentum, the ends rubber-band, a release
+ * snaps to one row and springs. digits 0 prints naturally, 2 zero-pads ("09"). cb gets every
+ * user-driven change; os_wheel_set is silent. NULL: max <= min, w <= 0, h outside 44..308,
+ * or the pool is full. */
+os_node_t *os_node_wheel(os_node_t *parent, int x, int y, int w, int h, int min, int max, int value, int digits,
+                         os_wheel_cb_t cb, void *ctx);
+/* Set the value without calling cb; animated springs to it (ignored while the finger holds it) */
+void os_wheel_set(os_node_t *wheel, int value, bool animated);
+int os_wheel_value(os_node_t *wheel);
+
+/* ---- alarms (os/alarm.c; the ringing screen is os/alarm_ui.c) ---- */
+
+#define OS_ALARM_MAX        8
+
+typedef struct {
+    uint8_t id;             /* 0 .. OS_ALARM_MAX-1 */
+    bool enabled;
+    uint8_t hour, minute;   /* local time */
+    uint8_t days;           /* bit 0 = Monday .. bit 6 = Sunday; 0 = once (it then switches itself off) */
+    char label[24];         /* UTF-8; "" shows «Будильник» */
+    uint8_t sound;          /* 0..2: «Сигнал», «Мягкий», «Радио» */
+    bool snooze;            /* offer the Snooze button */
+    uint8_t volume;         /* 0..100: the alarm's own volume */
+} os_alarm_t;
+
+/* Stored alarms, one entry per id (disabled ones included); returns the count */
+size_t os_alarm_list(os_alarm_t *out, size_t max);
+/* Insert or replace by id (an unused id = a new alarm); false when the store is full */
+esp_err_t os_alarm_set(const os_alarm_t *a);
+void os_alarm_delete(uint8_t id);
+/* Local unix time of the next ringing, 0 when nothing is enabled (snooze included) */
+int64_t os_alarm_next(void);
+/* The ringing screen: done / again in 9 minutes */
+void os_alarm_stop(void);
+void os_alarm_snooze(void);
+/* Id of the alarm ringing now, -1 when silent */
+int os_alarm_ringing(void);
+
 /* ---- network: HTTP(S) requests and WebSockets (need Wi-Fi CONNECTED) ---- */
 
 typedef enum {
@@ -352,6 +425,9 @@ typedef enum {
 /* Open ws:// or wss:// (headers as for requests); returns the id or a negative os_net_err_t.
  * Connection progress via OS_EVT_NET_WS; on "msg" drain with os_net_ws_recv until it returns 0. */
 int os_net_ws_open(const char *url, const char *headers);
+/* As os_net_ws_open, but the server is verified against ca_pem (PEM) only, common name not
+ * checked; ca_pem is copied into PSRAM for the connection's lifetime. Needs Wi-Fi CONNECTED. */
+int os_net_ws_open_cert(const char *url, const char *headers, const char *ca_pem);
 /* Queue one frame (text or binary); 0 queued, negative error. Send failures surface as a state change */
 int os_net_ws_send(int id, const void *data, size_t len, bool binary);
 /* Next received chunk: bytes copied (0 = nothing, -1 = cap too small, frame kept), sets *binary */

@@ -162,6 +162,9 @@ ICONS = [
     ("OS_ICON_GEAR", 64, 64, phosphor("gear-six")),
     ("OS_ICON_CHIP", 64, 64, phosphor("cpu")),
     ("OS_ICON_HASH", 64, 64, phosphor("hash", "bold")),
+    ("OS_ICON_CLOCK", 64, 64, phosphor("clock", "fill")),
+    ("OS_ICON_ALARM_SMALL", 26, 26, phosphor("alarm", "bold")),
+    ("OS_ICON_TRASH", 26, 26, phosphor("trash", "bold")),
 ]
 
 

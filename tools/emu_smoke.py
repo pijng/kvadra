@@ -401,12 +401,16 @@ def main():
         if img_before[48 * row:] != img_after[48 * row:]:
             failures.append("after a cut band the screen is repainted to the same picture")
 
-        # Apps: the Settings icon (128,132). Settings is a list of sections
-        # (Wi-Fi 194, Bluetooth 262, Экран 354, Звук 422, Система 514 after scrolling) that
-        # open screens of their own.
+        # Apps: the Settings icon (128,132). Settings is a list of sections whose rows start at
+        # KIT_LIST_Y 160 and are KIT_ROW_H 68 high, groups 24 px apart: Wi-Fi 194, Bluetooth 262,
+        # Ассистент 354, Экран 446, Звук 514, Система 606, Об устройстве 674. The content is
+        # 612 px; with END_PAD 16 and the 28 px safe-area gap over the 384 px viewport the list
+        # scrolls up to 272 px, so Звук and the groups below it are tapped after scrolling.
         expect("tap 128 132", {"app": "settings", "running": 1}, "the icon opens Settings")
         ctl.call("shot " + os.path.join(args.out, "settings_main.ppm"))
-        ui_after("tap 240 354")                                          # Экран
+        # Экран spans 412..480; its centre 446 is inside the 40 px home-gesture zone at the
+        # bottom edge (y >= 440), so tap its upper part at 428
+        ui_after("tap 240 428")                                          # Экран
         # Brightness slider (row centre y 226): at 255 the knob is at x 381; 288 px of travel for
         # 245 steps, so 29 px to the left is ~230
         got = ui_after("swipe 381 226 352 226 300")
@@ -424,7 +428,10 @@ def main():
                "a tap on a pushed screen does not move the slider of the screen under it")
         ui_after("tap 60 72")
         expect("tap 60 72", {"app": "settings"}, "the back link returns to the list")
-        ui_after("tap 240 422")                                          # Звук
+        # Звук (row centre 514) is past the 384 px viewport: scroll the list to its 272 px end,
+        # where the row shows at 514 - 272 = 242
+        ui_after("swipe 240 420 240 120 400")                           # scroll the list to its end
+        ui_after("tap 240 242")                                          # Звук
         expect("tap 240 294", {"app": "settings", "mic": 0}, "the Microphone row turns the microphone off")
         path = os.path.join(args.out, "settings_sound.ppm")
         ctl.call(f"shot {path}")
@@ -438,11 +445,11 @@ def main():
         expect_pixel(path, 390, 294, (48, 209, 88), "Settings follows the change made in Control Center")
         expect("swipe 4 240 300 240 300", {"app": "settings", "running": 1}, "swipe from the left edge goes back a screen")
         expect("swipe 4 240 300 240 300", {"app": "launcher", "running": 1}, "on the first screen it goes home")
-        # The System screen is now the last section row of Settings. Its row sits at y 480 in
-        # the list; the list scrolls to a 180 px offset (END_PAD + the 28 px safe-area gap), so
-        # the row is tapped at y 514 - 180 = 334. The memory charts fill once per second under it.
+        # The System screen is now the last section row of Settings. Its row sits at y 572 in
+        # the list; the list scrolls to a 272 px offset (END_PAD + the 28 px safe-area gap), so
+        # the row is tapped at y 606 - 272 = 334. The memory charts fill once per second under it.
         expect("tap 128 132", {"app": "settings", "running": 1}, "Settings comes back without a restart")
-        ui_after("swipe 240 400 240 200 400")                           # scroll the list to its end
+        ui_after("swipe 240 420 240 120 400")                           # scroll the list to its end
         expect("tap 240 334", {"app": "settings"}, "the Система row opens the system screen")
         ctl.call("shot " + os.path.join(args.out, "settings_system.ppm"))
         expect("tap 60 72", {"app": "settings"}, "the back link returns to the section list")
@@ -471,9 +478,21 @@ def main():
         final_bright = got["bright"]
         expect("tap 240 450", {"shade": 0}, "a tap on empty glass closes it")
 
-        # Installed WASM app (apps/counter, from the /storage image): opens from its icon (second
+        # Clock opens from its tile (second slot): an empty list on a fresh device, then «+» in
+        # the header (432,76) pushes the alarm editor; its «Отмена»/back link (60,72) returns.
+        expect("tap 352 132", {"app": "clock", "running": 1}, "the Часы icon opens Clock")
+        ctl.call("shot " + os.path.join(args.out, "clock_empty.ppm"))
+        expect("tap 432 76", {"app": "clock"}, "the plus button opens the alarm editor")
+        path = os.path.join(args.out, "clock_editor.ppm")
+        ctl.call(f"shot {path}")
+        expect_pixel(path, 240, 390, (32, 32, 32), "the alarm editor shows the time card")
+        expect("tap 60 72", {"app": "clock"}, "the editor's cancel link returns to the list")
+        expect("swipe 240 476 240 300 120", {"app": "launcher", "running": 1},
+               "a flick up from the bottom goes home from Clock")
+
+        # Installed WASM app (apps/counter, from the /storage image): opens from its icon (third
         # slot), taps reach it (+ 384,224 / − 96,224), nav push, back gesture, home
-        expect("tap 352 132", {"app": "counter"}, "the WASM app opens from its icon")
+        expect("tap 128 310", {"app": "counter"}, "the WASM app opens from its icon")
         for _ in range(3):
             ui_after("tap 384 224")
         expect("tap 96 224", {"app": "counter"}, "taps reach the WASM app")

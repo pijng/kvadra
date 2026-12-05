@@ -10,6 +10,7 @@
  *   rowns <ns>              assumed scan time of one line for pacing 1..2
  */
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -33,6 +34,10 @@
 static const char *TAG = "os.console";
 
 #define CONSOLE_LINE    96
+
+static uint16_t wav_u16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+static uint32_t wav_u32(const uint8_t *p)
+{ return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
 
 static void run(char *line)
 {
@@ -153,6 +158,148 @@ static void run(char *line)
             printf("ok %s\n", line);
             return;
         }
+    } else if (!strcmp(line, "audio") && arg) {
+        /* audio tone <hz> <ms> | audio play <path.wav> | audio vol <0..100> | audio ref */
+        if (!strncmp(arg, "tone ", 5)) {
+            int hz = 0, ms = 0, db = AUDIO_TEST_DB;
+            if (sscanf(arg + 5, "%d %d %d", &hz, &ms, &db) < 2 || hz < 20 || hz > 8000 || ms < 10 || ms > 10000) {
+                printf("err usage: audio tone <20..8000 Hz> <10..10000 ms>\n");
+                return;
+            }
+            if (audio_play_start() != ESP_OK) {
+                printf("err audio tone start\n");
+                return;
+            }
+            audio_set_test_level_db(db);          /* clamps to -20 dB or quieter */
+            static int16_t pcm[320];
+            const int total = ms * 16;      /* samples at 16 kHz */
+            for (int done = 0; done < total; ) {
+                const int frames = total - done > 320 ? 320 : total - done;
+                for (int i = 0; i < frames; i++) {
+                    const float t = (float)(done + i) * (float)hz / 16000.0f;
+                    pcm[i] = (int16_t)(sinf(t * 6.2831853f) * 2000.0f);
+                }
+                const size_t n = audio_play_write(pcm, (size_t)frames, 1000);
+                if (n == 0) {
+                    printf("err audio tone write\n");
+                    break;
+                }
+                done += (int)n;
+            }
+            audio_play_stop();
+        } else if (!strncmp(arg, "play ", 5)) {
+            FILE *f = fopen(arg + 5, "rb");
+            if (!f) {
+                printf("err audio play open '%s'\n", arg + 5);
+                return;
+            }
+            uint8_t riff[12];
+            bool ok = fread(riff, 1, sizeof(riff), f) == sizeof(riff) &&
+                      !memcmp(riff, "RIFF", 4) && !memcmp(riff + 8, "WAVE", 4);
+            bool fmt = false, played = false;
+            if (ok && audio_play_start() != ESP_OK) {
+                ok = false;
+            }
+            if (ok) {
+                static int16_t pcm[320];
+                while (ok) {
+                    uint8_t ch[8];
+                    if (fread(ch, 1, sizeof(ch), f) != sizeof(ch)) {
+                        break;
+                    }
+                    const uint32_t len = wav_u32(ch + 4);
+                    if (!memcmp(ch, "fmt ", 4)) {
+                        uint8_t h[16];
+                        if (len < 16 || fread(h, 1, 16, f) != 16) { ok = false; break; }
+                        fmt = wav_u16(h) == 1 && wav_u16(h + 2) == 1 && wav_u32(h + 4) == 16000 &&
+                              wav_u16(h + 14) == 16;
+                        if (len > 16 && fseek(f, (long)(len - 16), SEEK_CUR) != 0) { ok = false; break; }
+                    } else if (!memcmp(ch, "data", 4)) {
+                        if (!fmt) { ok = false; break; }
+                        played = true;
+                        size_t left = len;
+                        while (left >= sizeof(int16_t)) {
+                            size_t n = left / sizeof(int16_t);
+                            if (n > 320) { n = 320; }
+                            if (fread(pcm, sizeof(int16_t), n, f) != n ||
+                                audio_play_write(pcm, n, 1000) != n) { ok = false; break; }
+                            left -= n * sizeof(int16_t);
+                        }
+                        break;
+                    } else if (fseek(f, (long)len + (long)(len & 1u), SEEK_CUR) != 0) {
+                        ok = false;
+                    }
+                }
+                audio_play_stop();
+            }
+            fclose(f);
+            if (!ok || !played) {
+                printf("err audio play (need 16 kHz mono 16-bit PCM wav)\n");
+                return;
+            }
+        } else if (!strcmp(arg, "ref")) {
+            /* Play 1 kHz for 1 s and compare the microphone and the ES8311 tap. Run with the
+             * microphone service idle: while voice runs, both share 10 ms RX blocks. */
+            const bool was_running = audio_running();
+            if (audio_start() != ESP_OK || audio_play_start() != ESP_OK) {
+                printf("err audio ref start\n");
+                if (!was_running) { audio_stop(); }
+                return;
+            }
+            audio_set_test_level_db(AUDIO_TEST_DB);
+            static int16_t mic[320], ref[320], pcm[320];
+            long long sm = 0, sr = 0;
+            size_t cnt = 0;
+            for (int blk = 0; blk < 50 && cnt < 16000; blk++) {     /* 50 x 20 ms = 1 s */
+                for (int i = 0; i < 320; i++) {
+                    const float t = (float)(blk * 320 + i) * 1000.0f / 16000.0f;
+                    pcm[i] = (int16_t)(sinf(t * 6.2831853f) * 2000.0f);
+                }
+                if (audio_play_write(pcm, 320, 1000) != 320 || !audio_read_ref(mic, ref, 320, 1000)) {
+                    printf("err audio ref read\n");
+                    break;
+                }
+                for (int i = 0; i < 320; i++) {
+                    sm += mic[i] < 0 ? -mic[i] : mic[i];
+                    sr += ref[i] < 0 ? -ref[i] : ref[i];
+                }
+                cnt += 320;
+            }
+            printf("ref mic %.1f ref %.1f (mean |x|, %u samples, 1 kHz tone)\n",
+                   cnt ? (double)sm / (double)cnt : 0.0, cnt ? (double)sr / (double)cnt : 0.0, (unsigned)cnt);
+            audio_play_stop();
+            if (!was_running) { audio_stop(); }
+        } else if (!strcmp(arg, "delay")) {
+            if (assistant_state() != OS_ASSIST_IDLE) {
+                printf("err audio delay (call active)\n");
+                return;
+            }
+            int d = 0;
+            if (audio_delay_probe(&d) != ESP_OK) {
+                printf("err audio delay\n");
+                return;
+            }
+            printf("delay %d samples (%.1f ms)\n", d, d * 1000.0 / 16000.0);
+        } else if (!strcmp(arg, "slots") || !strncmp(arg, "slots ", 6)) {
+            const int db = arg[5] ? atoi(arg + 6) : AUDIO_TEST_DB;
+            if (audio_slot_levels(db) != ESP_OK) {
+                printf("err audio slots\n");
+                return;
+            }
+        } else if (!strncmp(arg, "vol ", 4)) {
+            const int v = atoi(arg + 4);
+            if (v < 0 || v > 100) {
+                printf("err usage: audio vol <0..100>\n");
+                return;
+            }
+            (void)os_setting_set(OS_SETTING_VOLUME, v);
+            audio_set_volume(v);
+        } else {
+            printf("err usage: audio tone <hz> <ms> [db] | slots [db] | delay | play <path.wav> | vol <0..100> | ref\n");
+            return;
+        }
+        printf("ok audio\n");
+        return;
     } else if (!strcmp(line, "set") && arg) {
         /* set <key> <value>: any system setting (wifi, bt, autolock, bright, ...), as the UI would */
         char *val = strchr(arg, ' ');
@@ -164,7 +311,7 @@ static void run(char *line)
             }
         }
     } else if (!strcmp(line, "voice") && (!arg || strncmp(arg, "wake", 4))) {
-        /* voice | voice log 0|1 | voice cutoff 0..255 | voice replay /storage/x.wav */
+        /* voice | voice log 0|1 | voice cutoff 0..255 | voice replay /storage/x.wav [stop] */
         if (!arg) {
             char st[160];
             voice_status(st, sizeof(st));
@@ -174,12 +321,19 @@ static void run(char *line)
         } else if (!strncmp(arg, "cutoff ", 7)) {
             voice_set_cutoff(atoi(arg + 7));
         } else if (!strncmp(arg, "replay ", 7)) {
-            if (voice_replay(arg + 7) != ESP_OK) {
+            /* voice replay <path.wav> [stop]: `stop` runs the stop model, not the wake model */
+            char *path = arg + 7;
+            char *sep = strrchr(path, ' ');
+            const bool stop = sep && !strcmp(sep + 1, "stop");
+            if (stop) {
+                *sep = '\0';
+            }
+            if (voice_replay(path, stop) != ESP_OK) {
                 printf("err voice replay\n");
                 return;
             }
         } else {
-            printf("err usage: voice [log 0|1|cutoff N|replay PATH|wake]\n");
+            printf("err usage: voice [log 0|1|cutoff N|replay PATH [stop]|wake]\n");
             return;
         }
         printf("ok voice\n");
@@ -190,6 +344,25 @@ static void run(char *line)
         strncpy(ev.key, WAKE_MODEL_KEY, sizeof(ev.key) - 1);
         os_publish(&ev);
         printf("ok voice\n");
+        return;
+    } else if (!strcmp(line, "assistant") && arg) {
+        /* assistant start | stop | state */
+        if (!strcmp(arg, "start")) {
+            const esp_err_t err = assistant_start();
+            if (err != ESP_OK) {
+                printf("err assistant start %s\n", esp_err_to_name(err));
+                return;
+            }
+        } else if (!strcmp(arg, "stop")) {
+            assistant_stop();
+        } else if (!strcmp(arg, "state")) {
+            printf("assistant state %d\n", assistant_state());
+            return;
+        } else {
+            printf("err usage: assistant start|stop|state\n");
+            return;
+        }
+        printf("ok assistant\n");
         return;
     } else if (!strcmp(line, "net") && arg) {
         /* net get <url> | net ws <url> <text> */
@@ -273,6 +446,58 @@ static void run(char *line)
         }
         printf("err usage: net get <url> | net ws <url> <text>\n");
         return;
+    } else if (!strcmp(line, "alarm") && arg) {
+        /* alarm list | alarm set <id> <HH:MM> [days 0..127] | alarm del <id> | alarm test <id> */
+        if (!strcmp(arg, "list")) {
+            os_alarm_t a[OS_ALARM_MAX];
+            const size_t n = os_alarm_list(a, OS_ALARM_MAX);
+            for (size_t i = 0; i < n; i++) {
+                printf("%u %02u:%02u %s days %02x '%s' snd %u vol %u\n", a[i].id, a[i].hour, a[i].minute,
+                       a[i].enabled ? "on " : "off", a[i].days, a[i].label, a[i].sound, a[i].volume);
+            }
+            const int64_t next = os_alarm_next();
+            printf("next %lld ringing %d\n", (long long)next, os_alarm_ringing());
+        } else if (!strncmp(arg, "set ", 4)) {
+            unsigned id = 0, hh = 0, mm = 0, days = 0;
+            char label[24] = "";
+            if (sscanf(arg + 4, "%u %u:%u %u %23[^\n]", &id, &hh, &mm, &days, label) < 3 || id >= OS_ALARM_MAX ||
+                hh > 23 || mm > 59 || days > 127) {
+                printf("err usage: alarm set <id> <HH:MM> [days] [label]\n");
+                return;
+            }
+            os_alarm_t a = { .id = (uint8_t)id, .enabled = true, .hour = (uint8_t)hh, .minute = (uint8_t)mm,
+                             .days = (uint8_t)days, .sound = 0, .snooze = true, .volume = 60 };
+            snprintf(a.label, sizeof(a.label), "%s", label);
+            if (os_alarm_set(&a) != ESP_OK) {
+                printf("err alarm set\n");
+                return;
+            }
+        } else if (!strncmp(arg, "del ", 4)) {
+            os_alarm_delete((uint8_t)atoi(arg + 4));
+        } else if (!strncmp(arg, "test ", 5)) {
+            /* Ring an alarm now: set it to the current local minute, every day, and let the
+             * 1 Hz scheduler pick it up */
+            const time_t now = time(NULL) + (time_t)os_setting_get(OS_SETTING_TZ, OS_TZ_DEFAULT) * 60;
+            const struct tm *lt = gmtime(&now);
+            if (!lt) {
+                printf("err alarm test (clock)\n");
+                return;
+            }
+            /* Quiet by default: a test must not wake the house at night */
+            os_alarm_t a = { .id = (uint8_t)atoi(arg + 5), .enabled = true, .hour = (uint8_t)lt->tm_hour,
+                             .minute = (uint8_t)lt->tm_min, .days = 0x7F, .sound = 1, .snooze = true,
+                             .volume = 12 };
+            snprintf(a.label, sizeof(a.label), "Проверка");
+            if (os_alarm_set(&a) != ESP_OK) {
+                printf("err alarm test\n");
+                return;
+            }
+        } else {
+            printf("err usage: alarm list|set <id> <HH:MM> [days] [label]|del <id>|test <id>\n");
+            return;
+        }
+        printf("ok alarm\n");
+        return;
     } else if (!strcmp(line, "mem")) {
         static const struct { const char *name; uint32_t caps; } kinds[] = {
             { "internal", MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT }, { "dma", MALLOC_CAP_DMA },
@@ -328,7 +553,7 @@ static void run(char *line)
         return;
     }
     printf("err usage: time <unix> | tz <minutes> | pace <0|1|2> | rowns <ns> | madctl <hex> | pmu | mem | shot"
-           " | set <key> <value> | tap | swipe | wifi ... | bt [scan|list]\n");
+           " | alarm ... | set <key> <value> | tap | swipe | wifi ... | bt [scan|list]\n");
 }
 
 /* Bytes from one line source into its line buffer; runs complete lines */
@@ -377,8 +602,9 @@ void console_start(void)
     const bool uart_ok = uart_is_driver_installed(UART_NUM_0) ||
                          uart_driver_install(UART_NUM_0, 256, 0, 0, NULL, 0) == ESP_OK;
     if (!(usb_ok && uart_ok) ||
-        xTaskCreatePinnedToCoreWithCaps(console_task, "console", 6144, NULL, 1, NULL, 0,
-                                        MALLOC_CAP_SPIRAM) != pdPASS) {
+        /* Internal stack: commands read NVS and /storage, and flash access with the cache off
+         * asserts on a PSRAM stack (esp_task_stack_is_sane_cache_disabled) */
+        xTaskCreatePinnedToCore(console_task, "console", 6144, NULL, 1, NULL, 0) != pdPASS) {
         ESP_LOGW(TAG, "no service console");
     }
 }

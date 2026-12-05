@@ -109,6 +109,9 @@ esp_err_t os_setting_set(const char *key, int32_t value)
         return ESP_ERR_NO_MEM;
     }
     if (changed) {
+        if (!strcmp(key, OS_SETTING_VOLUME)) {
+            audio_set_volume((int)value);
+        }
         os_event_t ev = { .id = OS_EVT_SETTING_CHANGED, .value = value };
         strncpy(ev.key, key, sizeof(ev.key) - 1);
         os_publish(&ev);
