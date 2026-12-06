@@ -51,7 +51,7 @@ static const char *TAG = "os.ota";
 #define OTA_JSON_MAX        (64 * 1024)   /* release JSON with the notes; PSRAM */
 #define OTA_CHUNK           4096          /* read/write chunk; internal (flash writes from DRAM) */
 #define OTA_SIG_MAX         160           /* DER P-256 signature: 68..72 bytes */
-#define OTA_NOTES_MAX       512
+#define OTA_NOTES_MAX       2048
 #define OTA_VERSION_MAX     24
 #define OTA_TASK_STACK      8192          /* internal: TLS + esp_ota_*; PSRAM would fault on writes */
 #define OTA_TASK_PRIO       2

@@ -44,8 +44,11 @@ enum { WIFI_D_SSID, WIFI_D_IP, WIFI_D_SIGNAL, WIFI_D_MAC, WIFI_D_LINES };
 #define CHART_CARD_H    (CHART_TOP + CHART_CAPTION + CHART_GAP + CHART_H + CHART_BOTTOM)
 #define CHART_GAP_Y     20
 
-/* Экран «Обновление»: две строки версий, заметки к релизу, кнопка и полоса загрузки */
-#define OTA_NOTES_LINES 3               /* the first 200 chars of the release notes (~3 lines) */
+/* Экран «Обновление»: две строки версий, превью заметок к релизу, строка «Что нового»,
+ * кнопка и полоса загрузки */
+#define OTA_NOTES_LINES 3               /* preview lines on the screen; the rest is on «Что нового» */
+#define OTA_NOTES_TEXT_MAX 2048         /* the body ota.c keeps as-is (OTA_NOTES_MAX) */
+#define OTA_LINE_EXTRA  8               /* «• » instead of «- »: a couple of bytes per line */
 #define OTA_BAR_H       8
 
 /* Экран «Ассистент»: карточка адреса и PIN, пока сервер настройки запущен */
@@ -107,12 +110,15 @@ static struct {
     os_node_t *sys_ram_caption, *sys_psram_caption;
     os_node_t *sys_ram_chart, *sys_psram_chart;
     /* «Обновление» screen (NULL when it is not open) */
-    os_node_t *ota_page;
+    os_node_t *ota_page, *ota_body;
     os_node_t *ota_new_value;
     os_node_t *ota_notes[OTA_NOTES_LINES];
     os_node_t *ota_button, *ota_button_label;
     os_node_t *ota_bar_track, *ota_bar_fill;
     os_node_t *ota_footer1, *ota_footer2;
+    bool ota_has_notes;                 /* the body has the «Что нового» row */
+    char ota_text[OTA_NOTES_TEXT_MAX];  /* the release body, valid UTF-8 */
+    char ota_line[OTA_NOTES_TEXT_MAX + OTA_LINE_EXTRA];  /* one wrapped line while walking */
     char ota_error[OS_KEY_MAX];
     /* «Ассистент» screen (NULL when it is not open) */
     os_node_t *assist_page, *assist_body;
@@ -1067,7 +1073,10 @@ static void open_system(os_node_t *node, void *ctx)
 
 /* ---- «Обновление» ---- */
 
-/* First max_bytes of src, cut on a UTF-8 code-point boundary */
+static void ota_install_tap(os_node_t *node, void *ctx);
+
+/* First max_bytes of src, cut on a UTF-8 code-point boundary. ota.c stores the GitHub body by
+ * bytes, so an incomplete code point at the end is dropped too. */
 static void utf8_prefix(char *out, size_t cap, const char *src, size_t max_bytes)
 {
     size_t n = strlen(src);
@@ -1077,6 +1086,18 @@ static void utf8_prefix(char *out, size_t cap, const char *src, size_t max_bytes
             n--;
         }
     }
+    size_t start = n;
+    while (start > 0 && ((unsigned char)src[start - 1] & 0xC0) == 0x80) {
+        start--;
+    }
+    if (start > 0) {
+        const unsigned char lead = (unsigned char)src[start - 1];
+        const int need = lead < 0x80 ? 1 : (lead & 0xE0) == 0xC0 ? 2 : (lead & 0xF0) == 0xE0 ? 3 :
+                         (lead & 0xF8) == 0xF0 ? 4 : 0;
+        if (need == 0 || start - 1 + (size_t)need > n) {
+            n = start - 1;      /* a stray byte or half a code point: leave it out */
+        }
+    }
     if (n >= cap) {
         n = cap - 1;
     }
@@ -1084,69 +1105,209 @@ static void utf8_prefix(char *out, size_t cap, const char *src, size_t max_bytes
     out[n] = '\0';
 }
 
-/* Release notes, word-wrapped into OTA_NOTES_LINES (the last line ends with … when cut) */
+/* The release body as ota.c keeps it, cut to what fits and made valid UTF-8 */
+static const char *ota_notes_text(void)
+{
+    utf8_prefix(s.ota_text, sizeof(s.ota_text), ota_notes(), OTA_NOTES_TEXT_MAX - 1);
+    return s.ota_text;
+}
+
+/* Is there a word left from p? (spaces and line breaks do not count) */
+static bool ota_notes_more(const char *p)
+{
+    for (; *p; p++) {
+        if (*p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The notes have something the wrap would show */
+static bool ota_notes_present(void)
+{
+    return ota_notes_more(ota_notes_text());
+}
+
+/* One wrapped line: gap = a blank source line (text is NULL), more = the notes go on */
+typedef bool (*ota_line_cb)(void *ctx, const char *text, bool gap, bool more);
+
+/* Wrap the release notes to max_w px: one paragraph per source line, «- »/«* »/«• » become «• »,
+ * a leading «#» heading mark is dropped, blank lines become one half-line gap, words are never
+ * broken. Calls cb for each line and stops when it returns false. */
+static void ota_notes_walk(int max_w, ota_line_cb cb, void *ctx)
+{
+    const char *p = ota_notes_text();
+    char *line = s.ota_line;
+    bool emitted = false, gap = false;
+    while (*p) {
+        const char *end = p;
+        while (*end && *end != '\n') {
+            end++;
+        }
+        const char *b = p, *e = end;
+        while (b < e && (*b == ' ' || *b == '\t' || *b == '\r')) {
+            b++;
+        }
+        while (e > b && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r')) {
+            e--;
+        }
+        if (b == e) {
+            if (emitted && !gap && ota_notes_more(end)) {
+                if (!cb(ctx, NULL, true, true)) {
+                    return;
+                }
+                gap = true;
+            }
+        } else {
+            const char *q = b;
+            const char *bullet = "";
+            if (e - q >= 2 && (q[0] == '-' || q[0] == '*') && q[1] == ' ') {
+                bullet = "•";    /* the space comes with the word separator */
+                q += 2;
+            } else if (e - q >= 4 && (unsigned char)q[0] == 0xE2 && (unsigned char)q[1] == 0x80 &&
+                       (unsigned char)q[2] == 0xA2 && q[3] == ' ') {
+                bullet = "•";    /* the space comes with the word separator */
+                q += 4;
+            } else if (*q == '#') {
+                while (q < e && *q == '#') {
+                    q++;
+                }
+                while (q < e && (*q == ' ' || *q == '\t')) {
+                    q++;
+                }
+            }
+            const size_t blen = strlen(bullet);
+            size_t len = 0;
+            bool first = true;
+            line[0] = '\0';
+            while (q < e) {
+                while (q < e && (*q == ' ' || *q == '\t')) {
+                    q++;
+                }
+                if (q == e) {
+                    break;
+                }
+                const char *word = q;
+                while (q < e && *q != ' ' && *q != '\t') {
+                    q++;
+                }
+                const size_t wlen = (size_t)(q - word);
+                size_t at = len;
+                if (at == 0 && first && blen) {
+                    memcpy(line, bullet, blen);
+                    at = blen;
+                }
+                if (at) {
+                    line[at++] = ' ';
+                }
+                memcpy(line + at, word, wlen);
+                at += wlen;
+                line[at] = '\0';
+                if (len && os_text_width(OS_FONT_CAPTION, line) > max_w) {
+                    line[len] = '\0';
+                    if (!cb(ctx, line, false, true)) {
+                        return;
+                    }
+                    emitted = true;
+                    gap = false;
+                    first = false;
+                    memcpy(line, word, wlen);   /* the word starts the next line */
+                    line[wlen] = '\0';
+                    len = wlen;
+                } else {
+                    len = at;
+                }
+            }
+            if (len) {
+                if (!cb(ctx, line, false, ota_notes_more(end))) {
+                    return;
+                }
+                emitted = true;
+                gap = false;
+            }
+        }
+        p = *end ? end + 1 : end;
+    }
+}
+
+/* Preview on the screen: the first OTA_NOTES_LINES wrapped lines (gaps skipped), the last one
+ * ending with «…» when the notes go on and the ellipsis fits after the last word */
+typedef struct {
+    os_node_t **nodes;
+    int count;
+} ota_preview_t;
+
+static bool ota_preview_line(void *ctx, const char *text, bool gap, bool more)
+{
+    ota_preview_t *pv = ctx;
+    if (gap) {
+        return true;
+    }
+    if (pv->count >= OTA_NOTES_LINES) {
+        return false;
+    }
+    if (pv->count == OTA_NOTES_LINES - 1 && more) {
+        const int max_w = OS_SCREEN_W - 2 * KIT_MARGIN - 2 * KIT_INSET;
+        /* text is s.ota_line, the walker's buffer: append inside it, never cut a word */
+        if (os_text_width(OS_FONT_CAPTION, s.ota_line) + os_text_width(OS_FONT_CAPTION, "…") <= max_w) {
+            strcat(s.ota_line, "…");
+            text = s.ota_line;
+        }
+    }
+    if (pv->nodes[pv->count]) {
+        os_node_set_text(pv->nodes[pv->count], text);
+    }
+    pv->count++;
+    return pv->count < OTA_NOTES_LINES;
+}
+
+/* Release notes on the «Обновление» screen: a short preview, the rest is on «Что нового» */
 static void ota_notes_fill(void)
 {
     if (!s.ota_notes[0]) {
         return;
     }
-    char text[208];     /* 200 bytes of UTF-8 + the terminator */
-    utf8_prefix(text, sizeof(text), ota_notes(), 200);
-    const int max_w = OS_SCREEN_W - 2 * KIT_MARGIN - 2 * KIT_INSET;
-    const char *p = text;
-    int li = 0;
-    while (li < OTA_NOTES_LINES) {
-        while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') {
-            p++;
+    ota_preview_t pv = { s.ota_notes, 0 };
+    ota_notes_walk(OS_SCREEN_W - 2 * KIT_MARGIN - 2 * KIT_INSET, ota_preview_line, &pv);
+    for (int i = pv.count; i < OTA_NOTES_LINES; i++) {
+        if (s.ota_notes[i]) {
+            os_node_set_text(s.ota_notes[i], "");
         }
-        if (!*p) {
-            break;
-        }
-        char line[TEXT_MAX * 2] = "";
-        size_t len = 0;
-        while (*p) {
-            const char *word = p;
-            while (*p && *p != ' ' && *p != '\n' && *p != '\r' && *p != '\t') {
-                p++;
-            }
-            const size_t wl = (size_t)(p - word);
-            char cand[TEXT_MAX * 2];
-            if (len) {
-                snprintf(cand, sizeof(cand), "%.*s %.*s", (int)len, line, (int)wl, word);
-            } else {
-                snprintf(cand, sizeof(cand), "%.*s", (int)wl, word);
-            }
-            if (len && os_text_width(OS_FONT_CAPTION, cand) > max_w) {
-                p = word;       /* the word starts the next line */
-                break;
-            }
-            snprintf(line, sizeof(line), "%s", cand);
-            len = strlen(line);
-            while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') {
-                p++;
-            }
-            if (!*p) {
-                break;
-            }
-        }
-        if (li == OTA_NOTES_LINES - 1 && *p) {
-            char cut[TEXT_MAX * 2];
-            snprintf(cut, sizeof(cut), "%s…", line);
-            while (len && os_text_width(OS_FONT_CAPTION, cut) > max_w) {
-                do {
-                    len--;
-                } while (len && ((unsigned char)line[len] & 0xC0) == 0x80);
-                line[len] = '\0';
-                snprintf(cut, sizeof(cut), "%s…", line);
-            }
-            snprintf(line, sizeof(line), "%s", cut);
-        }
-        os_node_set_text(s.ota_notes[li], line);
-        li++;
     }
-    for (; li < OTA_NOTES_LINES; li++) {
-        os_node_set_text(s.ota_notes[li], "");
+}
+
+/* «Что нового»: the whole release body, one text node per wrapped line, the page scrolls */
+typedef struct {
+    os_node_t *page;
+    int y;
+} ota_notes_view_t;
+
+static bool ota_notes_view_line(void *ctx, const char *text, bool gap, bool more)
+{
+    ota_notes_view_t *view = ctx;
+    const int line_h = os_font_height(OS_FONT_CAPTION);
+    (void)more;
+    if (gap) {
+        view->y += line_h / 2;      /* a blank line is a half-line gap */
+    } else {
+        os_node_text(view->page, KIT_MARGIN + KIT_INSET, view->y, OS_FONT_CAPTION, OS_ALIGN_LEFT, KIT_SECONDARY,
+                     text);
+        view->y += line_h;
     }
+    return true;
+}
+
+static void ota_whats_new_tap(os_node_t *node, void *ctx)
+{
+    (void)node;
+    (void)ctx;
+    os_node_t *page = kit_nav_push(&s.nav, "Что нового", NULL);
+    if (!page) {
+        return;
+    }
+    ota_notes_view_t view = { page, KIT_CONTENT_Y };
+    ota_notes_walk(OS_SCREEN_W - 2 * KIT_MARGIN - 2 * KIT_INSET, ota_notes_view_line, &view);
 }
 
 /* Why the last OTA attempt failed (the event key), in words */
@@ -1183,11 +1344,71 @@ static bool ota_online(void)
     return os_setting_get(OS_SETTING_WIFI, 0) && st.state == OS_WIFI_CONNECTED;
 }
 
+/* Screen body: versions, the notes preview, «Что нового» when the notes are there, the install
+ * button, the download bar and the footer. Rebuilt when the notes appear or go away. */
+static void ota_layout(void)
+{
+    if (s.ota_body) {
+        os_node_destroy(s.ota_body);
+        s.ota_body = NULL;
+    }
+    s.ota_new_value = NULL;
+    s.ota_button = s.ota_button_label = NULL;
+    s.ota_bar_track = s.ota_bar_fill = NULL;
+    s.ota_footer1 = s.ota_footer2 = NULL;
+    memset(s.ota_notes, 0, sizeof(s.ota_notes));
+    os_node_t *page = s.ota_body = os_node_group(s.ota_page, 0, 0);
+    if (!page) {
+        s.ota_has_notes = false;
+        return;
+    }
+    os_status_t st;
+    os_get_status(&st);
+    const int row2_y = KIT_LIST_Y + KIT_ROW_H;
+    kit_group(page, KIT_LIST_Y, SYS_VER_ROWS);
+    kit_value_row(page, KIT_LIST_Y, "Сейчас", st.firmware_version);
+    s.ota_new_value = kit_value_row(page, row2_y, "Новая версия", "—");
+
+    const int line_h = os_font_height(OS_FONT_CAPTION);
+    const int notes_y = row2_y + KIT_ROW_H + OS_SPACE_XS;
+    for (int i = 0; i < OTA_NOTES_LINES; i++) {
+        s.ota_notes[i] = os_node_text(page, KIT_MARGIN + KIT_INSET, notes_y + i * line_h, OS_FONT_CAPTION,
+                                      OS_ALIGN_LEFT, KIT_SECONDARY, "");
+    }
+    int y = notes_y + OTA_NOTES_LINES * line_h;
+    if (s.ota_has_notes) {
+        y += OS_SPACE_S;
+        kit_group(page, y, 1);
+        kit_nav_row(page, y, OS_ICON_COUNT, 0, "Что нового", NULL, ota_whats_new_tap, NULL);
+        y += KIT_ROW_H;
+    }
+    const int button_y = y + OS_SPACE_S;
+    s.ota_button = os_node_rect(page, KIT_MARGIN, button_y, OS_SCREEN_W - 2 * KIT_MARGIN, KIT_ROW_H, OS_RADIUS_M,
+                                KIT_ACCENT);
+    os_node_on_tap(s.ota_button, ota_install_tap, NULL);
+    s.ota_button_label = os_node_text(page, OS_SCREEN_W / 2, KIT_CENTER(OS_FONT_HEADLINE, button_y, KIT_ROW_H),
+                                      OS_FONT_HEADLINE, OS_ALIGN_CENTER, KIT_TEXT, "Скачать и установить");
+    const int bar_y = button_y + KIT_ROW_H + OS_SPACE_S;
+    const int track_w = OS_SCREEN_W - 2 * KIT_MARGIN - 2 * KIT_INSET;
+    s.ota_bar_track = os_node_rect(page, KIT_MARGIN + KIT_INSET, bar_y, track_w, OTA_BAR_H, OTA_BAR_H / 2, KIT_FILL);
+    s.ota_bar_fill = os_node_rect(page, KIT_MARGIN + KIT_INSET, bar_y, 0, OTA_BAR_H, OTA_BAR_H / 2, KIT_ACCENT);
+    const int footer_y = bar_y + OTA_BAR_H + OS_SPACE_S;
+    s.ota_footer1 = os_node_text(page, KIT_MARGIN + KIT_INSET, footer_y, OS_FONT_CAPTION, OS_ALIGN_LEFT,
+                                 KIT_SECONDARY, "");
+    s.ota_footer2 = os_node_text(page, KIT_MARGIN + KIT_INSET, footer_y + line_h, OS_FONT_CAPTION, OS_ALIGN_LEFT,
+                                 KIT_SECONDARY, "");
+}
+
 /* «Обновление» screen: versions, notes, the install button, the download bar and the footer */
 static void ota_refresh(void)
 {
     if (!s.ota_page) {
         return;
+    }
+    const bool has_notes = ota_notes_present();
+    if (!s.ota_body || has_notes != s.ota_has_notes) {
+        s.ota_has_notes = has_notes;
+        ota_layout();
     }
     const int state = ota_state();
     char version[32];
@@ -1253,11 +1474,14 @@ static void ota_refresh(void)
 static void ota_closed(void)
 {
     s.ota_page = NULL;
+    s.ota_body = NULL;
+    s.ota_has_notes = false;
     s.ota_new_value = NULL;
     s.ota_button = s.ota_button_label = NULL;
     s.ota_bar_track = s.ota_bar_fill = NULL;
     s.ota_footer1 = s.ota_footer2 = NULL;
     memset(s.ota_notes, 0, sizeof(s.ota_notes));
+    s.ota_text[0] = '\0';
 }
 
 static void ota_install_tap(os_node_t *node, void *ctx)
@@ -1283,34 +1507,8 @@ static void open_ota(void)
         return;
     }
     s.ota_page = page;
-    os_status_t st;
-    os_get_status(&st);
-    const int row2_y = KIT_LIST_Y + KIT_ROW_H;
-    kit_group(page, KIT_LIST_Y, SYS_VER_ROWS);
-    kit_value_row(page, KIT_LIST_Y, "Сейчас", st.firmware_version);
-    s.ota_new_value = kit_value_row(page, row2_y, "Новая версия", "—");
-
-    const int line_h = os_font_height(OS_FONT_CAPTION);
-    const int notes_y = row2_y + KIT_ROW_H + OS_SPACE_XS;
-    for (int i = 0; i < OTA_NOTES_LINES; i++) {
-        s.ota_notes[i] = os_node_text(page, KIT_MARGIN + KIT_INSET, notes_y + i * line_h, OS_FONT_CAPTION,
-                                      OS_ALIGN_LEFT, KIT_SECONDARY, "");
-    }
-    const int button_y = notes_y + OTA_NOTES_LINES * line_h + OS_SPACE_S;
-    s.ota_button = os_node_rect(page, KIT_MARGIN, button_y, OS_SCREEN_W - 2 * KIT_MARGIN, KIT_ROW_H, OS_RADIUS_M,
-                                KIT_ACCENT);
-    os_node_on_tap(s.ota_button, ota_install_tap, NULL);
-    s.ota_button_label = os_node_text(page, OS_SCREEN_W / 2, KIT_CENTER(OS_FONT_HEADLINE, button_y, KIT_ROW_H),
-                                      OS_FONT_HEADLINE, OS_ALIGN_CENTER, KIT_TEXT, "Скачать и установить");
-    const int bar_y = button_y + KIT_ROW_H + OS_SPACE_S;
-    const int track_w = OS_SCREEN_W - 2 * KIT_MARGIN - 2 * KIT_INSET;
-    s.ota_bar_track = os_node_rect(page, KIT_MARGIN + KIT_INSET, bar_y, track_w, OTA_BAR_H, OTA_BAR_H / 2, KIT_FILL);
-    s.ota_bar_fill = os_node_rect(page, KIT_MARGIN + KIT_INSET, bar_y, 0, OTA_BAR_H, OTA_BAR_H / 2, KIT_ACCENT);
-    const int footer_y = bar_y + OTA_BAR_H + OS_SPACE_S;
-    s.ota_footer1 = os_node_text(page, KIT_MARGIN + KIT_INSET, footer_y, OS_FONT_CAPTION, OS_ALIGN_LEFT,
-                                 KIT_SECONDARY, "");
-    s.ota_footer2 = os_node_text(page, KIT_MARGIN + KIT_INSET, footer_y + line_h, OS_FONT_CAPTION, OS_ALIGN_LEFT,
-                                 KIT_SECONDARY, "");
+    s.ota_body = NULL;
+    s.ota_has_notes = false;
     if (ota_state() != OS_OTA_AVAILABLE && ota_state() != OS_OTA_DOWNLOADING && ota_state() != OS_OTA_VERIFYING &&
         ota_state() != OS_OTA_DONE) {
         ota_check();        /* opened from «Система» before the update was found */
