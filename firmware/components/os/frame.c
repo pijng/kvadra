@@ -377,11 +377,12 @@ void frame_power_stats(char *buf, size_t len)
 {
     snprintf(buf, len,
              "wakeups/s=%.2f cpu_mhz=%d max_mhz=%d wifi_ps=%s saver=%d asleep=%d capture=%d voice=%s"
-             " mic=%d assistant=%d free_internal=%u free_psram=%u",
+             " mic=%d assistant=%d wifi_sleep=%d free_internal=%u free_psram=%u",
              (double)s_wakeups_per_s, esp_clk_cpu_freq() / 1000000, s_pm_max_mhz, wifi_ps_name(),
              os_setting_get(OS_SETTING_AOD_SAVER, 1) ? 1 : 0, lock_sleeping() ? 1 : 0,
              audio_running() ? 1 : 0, voice_state_name(), os_setting_get(OS_SETTING_MIC, 1) ? 1 : 0,
              os_setting_get(OS_SETTING_ASSISTANT, 1) ? 1 : 0,
+             os_setting_get(OS_SETTING_WIFI_SLEEP, 0) ? 1 : 0,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 }

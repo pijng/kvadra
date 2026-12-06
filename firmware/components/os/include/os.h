@@ -127,6 +127,8 @@ void os_publish(const os_event_t *event);
 int32_t os_setting_get(const char *key, int32_t def);
 /* Stores the value; publishes OS_EVT_SETTING_CHANGED when it changed */
 esp_err_t os_setting_set(const char *key, int32_t value);
+/* False when the key was never written (os_setting_get then returns the caller default) */
+bool os_setting_present(const char *key);
 
 /* ---- assistant (assistant_setup.c): NVS namespace "assist" ---- */
 
@@ -441,6 +443,19 @@ int os_alarm_ringing(void);
 
 /* ---- network: HTTP(S) requests and WebSockets (need Wi-Fi CONNECTED) ---- */
 
+/* The Wi-Fi station and the background network budget.
+ *
+ * Foreground: while the screen is awake the station stays up and requests run unrestricted.
+ * Sleep policy (OS_SETTING_WIFI_SLEEP): 1 = the station stays up through sleep; 0 = the station
+ * is disconnected while the screen sleeps and comes back only in sync windows — every 15 min
+ * for 12 s by default, overridable from the console with `wifi period <s>` / `wifi window <s>`.
+ * A window is the ONLY background network opportunity: it is not extended for outstanding
+ * requests (a keep-alive or WebSocket would hold it open forever) and it is never moved earlier
+ * on an app's request. A request issued while the station is down fails at once with
+ * OS_NET_ERR_STATE; requests cut by the close finish with OS_NET_ERR_WINDOW. Nothing is queued
+ * by the system.
+ */
+
 typedef enum {
     OS_NET_OK = 0,
     OS_NET_ERR_ARG = -1,        /* bad method/url/arguments */
@@ -449,6 +464,8 @@ typedef enum {
     OS_NET_ERR_TIMEOUT = -4,
     OS_NET_ERR_CANCELED = -5,
     OS_NET_ERR_FAIL = -6,       /* DNS/TCP/TLS/HTTP failure */
+    OS_NET_ERR_WINDOW = -7,     /* the sync window closed with the request in flight */
+    OS_NET_ERR_PERM = -8,       /* the app has no network permission (WASM apps: app.json) */
 } os_net_err_t;
 
 #define OS_NET_MAX_BODY (256 * 1024)
@@ -460,6 +477,16 @@ typedef struct {
     bool truncated;             /* body cut at OS_NET_MAX_BODY (or the peer stalled mid-body) */
     uint32_t elapsed_ms;
 } os_net_result_t;
+
+typedef struct {
+    bool open;      /* a sync window is open right now */
+    int ms_left;    /* while open: the rest of the window, else 0 */
+    int ms_next;    /* while closed: until the next window opens, else 0 */
+} os_net_window_t;
+
+/* The background network budget: apps and services plan around it instead of guessing. With the
+ * station kept up (foreground, or wifi_sleep = 1) it reports open = true and ms_left = -1. */
+void os_net_window(os_net_window_t *out);
 
 /* Queue an HTTP(S) request (method NULL = GET; headers "K: V\r\n" or NULL; body may be NULL).
  * Returns the request id (> 0) or a negative os_net_err_t at once. OS_EVT_NET_DONE (value = id)

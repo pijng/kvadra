@@ -2,8 +2,10 @@
  * WASM app host: installed apps are WebAssembly modules run by WAMR (fast interpreter).
  *
  * Package: /storage/apps/<id>/app.wasm and app.json ({"name": "...", "color": [r, g, b],
- * "icon": "chip"}). Every valid package becomes an os_app_t (a slot with trampolines) before the
- * home screen is built; the module is loaded when the app starts and freed when it closes.
+ * "icon": "chip", "permissions": ["net"]}). Every valid package becomes an os_app_t (a slot with
+ * trampolines) before the home screen is built; the module is loaded when the app starts and
+ * freed when it closes. "net" in permissions is the only grant today: it lets the module call
+ * kvadra_net_* (sdk/include/kvadra_net.h); without it those calls fail with OS_NET_ERR_PERM.
  *
  * The app is built with the SDK (sdk/): the same os.h and ui_kit.h as the built-in apps, compiled
  * to wasm32. Its calls into the system are "env" imports implemented here; its exports
@@ -38,6 +40,7 @@ static const char *TAG = "wasm";
 #define STACK_SIZE      (16 * 1024) /* wasm operand/call stack */
 #define HOST_HEAP       0           /* the app has its own malloc (wasi-libc) */
 #define MAX_MODULE      (512 * 1024)
+#define NET_TRACK       8           /* request ids an app may own at once (4 live system-wide) */
 
 typedef enum { CB_NONE, CB_TAP, CB_SLIDER, CB_ANIM, CB_TEXT } cb_kind_t;
 
@@ -64,6 +67,8 @@ typedef struct slot {
     wasm_module_inst_t inst;
     wasm_exec_env_t env;
     bool dead;                      /* trapped: no more calls until restarted */
+    bool net;                       /* app.json permissions include "net" */
+    uint16_t net_ids[NET_TRACK];    /* system request ids this app owns, 0 = free */
     uint32_t key_buf;               /* app address of a OS_KEY_MAX buffer */
     handle_t h[MAX_NODES];
     int nh;                         /* handles used so far (high-water mark) */
@@ -153,6 +158,47 @@ static void node_freed(os_node_t *n)
                 a->h[i].cb = -1;
                 return;
             }
+        }
+    }
+}
+
+/* ---- network request ownership ----
+ *
+ * Request ids are system-wide, so an app may only see and release the ones it created: without
+ * this table one app could read or cancel another app's traffic. The table is per slot and is
+ * emptied when the module unloads.
+ */
+
+static bool net_owned(const slot_t *a, int id)
+{
+    if (id <= 0) {
+        return false;
+    }
+    for (int i = 0; i < NET_TRACK; i++) {
+        if ((int)a->net_ids[i] == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool net_track(slot_t *a, int id)
+{
+    for (int i = 0; i < NET_TRACK; i++) {
+        if (!a->net_ids[i]) {
+            a->net_ids[i] = (uint16_t)id;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void net_release_all(slot_t *a)
+{
+    for (int i = 0; i < NET_TRACK; i++) {
+        if (a->net_ids[i]) {
+            os_net_free(a->net_ids[i]);
+            a->net_ids[i] = 0;
         }
     }
 }
@@ -564,6 +610,138 @@ static void n_text_input(wasm_exec_env_t env, const char *title, const char *ini
     os_text_input(title, initial, secret != 0, done_label, text_tramp, &a->cb[c]);
 }
 
+/* ---- network (sdk/include/kvadra_net.h) ----
+ *
+ * The system keeps the response in PSRAM, out of the app's reach, so kvadra_net_result copies
+ * it into a buffer the app owns. Ids are system-wide: every call is checked against the slot's
+ * own table, and an app without the "net" permission never reaches the net service.
+ */
+
+/* Mirrors kvadra_net_result_t: four 32-bit fields, no padding on either side */
+typedef struct {
+    int32_t status;
+    int32_t len;
+    int32_t truncated;
+    uint32_t elapsed_ms;
+} net_result_wasm_t;
+_Static_assert(sizeof(net_result_wasm_t) == 16, "kvadra_net_result_t layout");
+_Static_assert(sizeof(os_net_window_t) == 12, "os_net_window_t layout");
+
+/* An optional string as an app offset: 0 is C NULL, anything else must be a valid string. NULL
+ * is possible only this way — the "$" signature would resolve 0 to the base of linear memory. */
+static const char *app_opt_str(wasm_module_inst_t inst, uint32_t addr, bool *ok)
+{
+    if (!addr) {
+        return NULL;
+    }
+    if (!wasm_runtime_validate_app_str_addr(inst, addr)) {
+        *ok = false;
+        return NULL;
+    }
+    return wasm_runtime_addr_app_to_native(inst, addr);
+}
+
+static int32_t n_net_request(wasm_exec_env_t env, uint32_t method, uint32_t url, uint32_t headers,
+                             uint32_t body, int32_t body_len)
+{
+    slot_t *a = APP();
+    if (!a || !a->net) {
+        return OS_NET_ERR_PERM;
+    }
+    if (body_len < 0 || body_len > OS_NET_MAX_BODY) {
+        return OS_NET_ERR_ARG;
+    }
+    wasm_module_inst_t inst = wasm_runtime_get_module_inst(env);
+    bool ok = true;
+    const char *m = app_opt_str(inst, method, &ok);
+    const char *u = ok ? app_opt_str(inst, url, &ok) : NULL;
+    const char *h = ok ? app_opt_str(inst, headers, &ok) : NULL;
+    if (!ok || !u) {
+        return OS_NET_ERR_ARG;
+    }
+    const void *p = NULL;
+    if (body_len) {
+        if (!body || !wasm_runtime_validate_app_addr(inst, body, (uint64_t)body_len)) {
+            return OS_NET_ERR_ARG;
+        }
+        p = wasm_runtime_addr_app_to_native(inst, body);
+    }
+    const int id = os_net_request(m, u, h, p, (size_t)body_len);
+    if (id <= 0) {
+        return id;
+    }
+    if (!net_track(a, id)) {
+        os_net_free(id);        /* not remembered: do not leave it holding a system slot */
+        return OS_NET_ERR_BUSY;
+    }
+    return id;
+}
+
+static int32_t n_net_result(wasm_exec_env_t env, int32_t id, uint32_t out, uint32_t buf, int32_t cap)
+{
+    slot_t *a = APP();
+    if (!a || !a->net || !net_owned(a, id) || cap < 0) {
+        return 0;
+    }
+    wasm_module_inst_t inst = wasm_runtime_get_module_inst(env);
+    if (!out || !wasm_runtime_validate_app_addr(inst, out, sizeof(net_result_wasm_t)) ||
+        (cap > 0 && (!buf || !wasm_runtime_validate_app_addr(inst, buf, (uint64_t)cap)))) {
+        return 0;
+    }
+    os_net_result_t r;
+    if (!os_net_result(id, &r)) {
+        return 0;
+    }
+    int32_t n = 0;
+    if (r.body && r.len && cap > 0) {
+        const size_t m = r.len < (size_t)cap ? r.len : (size_t)cap;
+        memcpy(wasm_runtime_addr_app_to_native(inst, buf), r.body, m);
+        n = (int32_t)m;
+    }
+    net_result_wasm_t *o = wasm_runtime_addr_app_to_native(inst, out);
+    o->status = r.status;
+    o->len = n;
+    o->truncated = (r.truncated || (size_t)n < r.len) ? 1 : 0;
+    o->elapsed_ms = r.elapsed_ms;
+    return 1;
+}
+
+static void n_net_cancel(wasm_exec_env_t env, int32_t id)
+{
+    (void)env;
+    slot_t *a = APP();
+    if (a && a->net && net_owned(a, id)) {
+        os_net_cancel(id);
+    }
+}
+
+static void n_net_free(wasm_exec_env_t env, int32_t id)
+{
+    (void)env;
+    slot_t *a = APP();
+    if (!a || !a->net || id <= 0) {
+        return;
+    }
+    for (int i = 0; i < NET_TRACK; i++) {
+        if ((int)a->net_ids[i] == id) {
+            os_net_free(id);
+            a->net_ids[i] = 0;
+            return;
+        }
+    }
+}
+
+static void n_net_window(wasm_exec_env_t env, uint32_t out)
+{
+    wasm_module_inst_t inst = wasm_runtime_get_module_inst(env);
+    if (!out || !wasm_runtime_validate_app_addr(inst, out, sizeof(os_net_window_t))) {
+        return;
+    }
+    os_net_window_t w;
+    os_net_window(&w);
+    *(os_net_window_t *)wasm_runtime_addr_app_to_native(inst, out) = w;
+}
+
 #define NAT(name, fn, sig) { name, (void *)(fn), sig, NULL }
 
 static NativeSymbol s_natives[] = {
@@ -602,6 +780,11 @@ static NativeSymbol s_natives[] = {
     NAT("os_app_home", n_app_home, "()"),
     NAT("os_log", n_log, "($)"),
     NAT("os_text_input", n_text_input, "($$i$ii)"),
+    NAT("kvadra_net_request", n_net_request, "(iiiii)i"),
+    NAT("kvadra_net_result", n_net_result, "(iiii)i"),
+    NAT("kvadra_net_cancel", n_net_cancel, "(i)"),
+    NAT("kvadra_net_free", n_net_free, "(i)"),
+    NAT("kvadra_net_window", n_net_window, "(i)"),
 };
 
 /* ---- lifecycle (per-slot trampolines: os_app_t callbacks carry no context) ---- */
@@ -685,6 +868,7 @@ static bool load(slot_t *a)
     a->dead = false;
     a->nh = 0;
     memset(a->cb, 0, sizeof(a->cb));
+    memset(a->net_ids, 0, sizeof(a->net_ids));
     /* WASI reactor: runs the C runtime's constructors */
     call_export(a, "_initialize", 0, NULL);
     /* Where event keys are copied for kvadra_event (a static buffer in the SDK glue) */
@@ -709,6 +893,7 @@ static void app_destroy(slot_t *a)
 {
     if (a->inst) {
         call_export(a, "kvadra_destroy", 0, NULL);
+        net_release_all(a);     /* requests must not outlive the module (or keep an app's slot) */
         unload(a);      /* the nodes are freed after this: their handles are gone with the table */
     }
 }
@@ -716,6 +901,11 @@ static void app_destroy(slot_t *a)
 static void app_event(slot_t *a, const os_event_t *e)
 {
     if (!a->inst || a->dead || !a->key_buf) {
+        return;
+    }
+    /* Request ids are system-wide: only the app that issued one hears its completion, and
+     * WebSockets are not part of the app API yet */
+    if ((e->id == OS_EVT_NET_DONE && (!a->net || !net_owned(a, e->value))) || e->id == OS_EVT_NET_WS) {
         return;
     }
     char *key = wasm_runtime_addr_app_to_native(a->inst, a->key_buf);
@@ -777,6 +967,16 @@ static char *read_text(const char *path)
     return buf;
 }
 
+static bool grants_net(const cJSON *permissions)
+{
+    for (const cJSON *p = permissions ? permissions->child : NULL; p; p = p->next) {
+        if (cJSON_IsString(p) && !strcmp(p->valuestring, "net")) {
+            return true;        /* unknown permissions are ignored: the array may grow */
+        }
+    }
+    return false;
+}
+
 static void add_app(const char *id)
 {
     if (strlen(id) >= sizeof(((slot_t *)0)->id)) {
@@ -789,7 +989,8 @@ static void add_app(const char *id)
     cJSON *json = text ? cJSON_Parse(text) : NULL;
     free(text);
     const cJSON *name = cJSON_GetObjectItem(json, "name"), *icon = cJSON_GetObjectItem(json, "icon"),
-                *color = cJSON_GetObjectItem(json, "color");
+                *color = cJSON_GetObjectItem(json, "color"),
+                *permissions = cJSON_GetObjectItem(json, "permissions");
     const os_icon_t ic = cJSON_IsString(icon) ? os_icon_by_name(icon->valuestring) : OS_ICON_COUNT;
     if (!cJSON_IsString(name) || ic == OS_ICON_COUNT || !cJSON_IsArray(color) || cJSON_GetArraySize(color) != 3) {
         ESP_LOGW(TAG, "%s: bad app.json (name, icon, color [r, g, b] needed)", id);
@@ -807,6 +1008,7 @@ static void add_app(const char *id)
     snprintf(a->path, sizeof(a->path), APPS_DIR "/%.31s/app.wasm", a->id);
     const int r = cJSON_GetArrayItem(color, 0)->valueint, g = cJSON_GetArrayItem(color, 1)->valueint,
               b = cJSON_GetArrayItem(color, 2)->valueint;
+    a->net = grants_net(permissions);
     cJSON_Delete(json);
     a->app = (os_app_t){
         .id = a->id,
@@ -825,7 +1027,7 @@ static void add_app(const char *id)
         return;
     }
     s_slots[s_nslots++] = a;
-    ESP_LOGI(TAG, "installed app %s (%s)", id, a->name);
+    ESP_LOGI(TAG, "installed app %s (%s)%s", id, a->name, a->net ? " [net]" : "");
 }
 
 void wasm_apps_load(void)

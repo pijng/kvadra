@@ -616,7 +616,7 @@ static void wifi_rebuild(void)
         return;
     }
 
-    kit_footer(page, y, "Выкл.: радио гаснет, раз в 15 мин", "на 12 с. Вкл.: связь, +68 мА.");
+    kit_footer(page, y, "Вкл.: связь и уведомления в сне. Выкл.:", "радио гаснет, раз в 15 мин на 12 с.");
     const int cap_y = y + WIFI_FOOTER_H + KIT_SECTION_GAP;
     search_caption(page, cap_y, "СЕТИ", s.wifi_scanning);
     const int list_rows = s.wifi_nets_count ? (int)s.wifi_nets_count : (s.wifi_scanning ? 0 : 1);

@@ -87,6 +87,16 @@ int32_t os_setting_get(const char *key, int32_t def)
     return out;
 }
 
+bool os_setting_present(const char *key)
+{
+    (void)os_setting_get(key, 0);     /* make sure it is cached */
+    portENTER_CRITICAL(&s_lock);
+    entry_t *e = lookup(key);
+    const bool present = e && e < &s_cache[s_count] && e->present;
+    portEXIT_CRITICAL(&s_lock);
+    return present;
+}
+
 esp_err_t os_setting_set(const char *key, int32_t value)
 {
     if (strlen(key) >= OS_KEY_MAX) {

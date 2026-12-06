@@ -12,12 +12,16 @@
 ```
 /storage/apps/<id>/
     app.wasm    модуль (wasm32, WASI reactor)
-    app.json    {"name": "Приложение", "color": [255, 149, 0], "icon": "hash"}
+    app.json    {"name": "Приложение", "color": [255, 149, 0], "icon": "hash",
+                 "permissions": ["net"]}
 ```
 
 - `id` — имя папки (до 31 символа), уникальное среди всех приложений.
 - `icon` — имя системной иконки без префикса в нижнем регистре (`OS_ICON_HASH` → `"hash"`); список —
   `os_assets.h`.
+- `permissions` — необязательный массив имён. `"net"` разрешает сетевые вызовы `kvadra_net_*`
+  (`sdk/include/kvadra_net.h`); без него запрос сразу возвращает `OS_NET_ERR_PERM`. Неизвестные
+  имена игнорируются, чтобы массив можно было расширять (позже — allowlist хостов).
 - При загрузке система находит пакеты в `/storage/apps` (до 8) и ставит их на рабочий стол после
   встроенных. Модуль читается в память при открытии приложения и выгружается при закрытии
   (в переключателе).
@@ -37,7 +41,7 @@ apps/<id>/*.c
 эталон для нового.
 
 - Заголовки: `firmware/components/os/include` (`os.h`, `os_assets.h`), `firmware/components/apps`
-  (`ui_kit.h`), `sdk/include` (заглушка `esp_err.h`).
+  (`ui_kit.h`), `sdk/include` (заглушка `esp_err.h` и `kvadra_net.h` — сеть для WASM).
 - `sdk/kvadra_app.c` линкуется в каждое приложение: экспорты `kvadra_create`, `kvadra_destroy`,
   `kvadra_event`, `kvadra_back`, `kvadra_key_buffer` вызывают поля `kvadra_app`.
 - Доступна libc (`snprintf`, `memcpy`, `malloc` — внутри памяти приложения).
@@ -45,8 +49,9 @@ apps/<id>/*.c
   Сборка падает, если модуль импортирует что-то ещё (проверяется секция импорта).
 - Графики: `os_node_chart(...)` создаёт график, `os_chart_push(...)` добавляет значение.
 - Ввод текста: `os_text_input(title, initial, secret, done_label, cb, ctx)` — системный лист с
-  клавиатурой; строка в `cb` живёт только на время вызова. Wi‑Fi и Bluetooth приложениям пока не
-  доступны.
+  клавиатурой; строка в `cb` живёт только на время вызова. Управление Wi‑Fi (сканирование,
+  подключение) и Bluetooth приложениям пока не доступны; сеть — только HTTP(S) через `kvadra_net_*`
+  и только с правом `"net"`.
 
 Не доступны приложению: `os_app_list`, `os_app_foreground`, `os_app_set_icon_node`,
 `os_get_status`, `os_publish`, `os_start`. Добавлен `os_log(text)` — строка в системный лог.
@@ -67,6 +72,71 @@ apps/<id>/*.c
   после закрытия в переключателе загружает его заново.
 - **Память:** модуль и его линейная память — в PSRAM (аллокатор WAMR поверх
   `heap_caps_malloc(MALLOC_CAP_SPIRAM)`), стек WASM 16 КБ на приложение, модуль до 512 КБ.
+
+## Сеть и фоновые окна
+
+Правила одинаковы для встроенных приложений (`os_net_*` из `os.h`) и для WASM (`kvadra_net_*` из
+`sdk/include/kvadra_net.h`).
+
+На переднем плане сеть не ограничена: пока экран горит, станция держится, и сетевые вызовы работают как обычно.
+
+В фоне (настройка `wifi_sleep` = 0, экран спит) сеть доступна только внутри окна синхронизации — по умолчанию раз в 15 минут на 12 секунд. Начало окна приходит событием `OS_EVT_WIFI` со значением `OS_WIFI_CONNECTED`, конец — `OS_WIFI_DISCONNECTED`.
+
+- Перед запросом, который может занять больше секунды, спросите `os_net_window()` (в WASM —
+  `kvadra_net_window()`): `open` и `ms_left` — реальный остаток окна.
+- Запрос, выданный вне окна, сразу возвращает `OS_NET_ERR_STATE`.
+- Запрос, оборванный закрытием окна, завершается статусом `OS_NET_ERR_WINDOW`: это повод начать заново в следующем окне, а не сетевая ошибка.
+- Окно не продлевается ради незавершённых запросов и не сдвигается раньше по просьбе приложения; keep-alive и WebSocket сон не переживают — фоновое приложение обязано подключаться заново в каждом окне.
+- Система ничего не копит в очереди за приложением.
+
+### Сеть в WASM-приложении
+
+`kvadra_net_*` — те же запросы, но с двумя отличиями:
+
+- нужен `"net"` в `permissions` манифеста; без него `kvadra_net_request` сразу возвращает
+  `OS_NET_ERR_PERM`, до сетевого сервиса вызов не доходит;
+- ответ лежит в PSRAM системы, а не в памяти приложения, поэтому `kvadra_net_result(id, &r, buf,
+  cap)` копирует до `cap` байт тела в буфер приложения и заполняет `r.status`, `r.len`,
+  `r.truncated` и `r.elapsed_ms`. Пока запрос не освобождён, тело можно читать повторно, передав
+  буфер больше; `r.truncated` = 1, если в буфер влезло меньше полного тела.
+
+На переднем плане ждать `OS_EVT_WIFI` не нужно: `kvadra_net_window()` сразу покажет `open = true`
+и `ms_left = -1`, так что запрос можно отправлять из `create`. В фоне приложение обязано сначала
+дождаться `OS_WIFI_CONNECTED` (или увидеть открытое окно тем же вызовом).
+
+Запрос завершается событием `OS_EVT_NET_DONE` со значением, равным id из `kvadra_net_request`.
+Приложение видит только свои id: чужие запросы не читаются, не отменяются и их события не
+доставляются. Одновременно во всей системе может быть не больше четырёх запросов; тело запроса —
+до `OS_NET_MAX_BODY` (256 КБ).
+
+```c
+#include "kvadra_net.h"
+
+static int req;
+static char body[4096];
+
+static void event(const os_event_t *e)
+{
+    if (e->id == OS_EVT_WIFI && e->value == OS_WIFI_CONNECTED) {
+        os_net_window_t w;
+        kvadra_net_window(&w);
+        if (w.open || w.ms_left == -1) {        /* foreground, or inside a sync window */
+            req = kvadra_net_request("GET", "https://example.com/data", NULL, NULL, 0);
+        }
+    } else if (e->id == OS_EVT_NET_DONE && e->value == req) {
+        kvadra_net_result_t r;
+        if (kvadra_net_result(req, &r, body, sizeof(body))) {
+            /* r.status, r.len, body; on OS_NET_ERR_WINDOW retry in the next window */
+        }
+        kvadra_net_free(req);
+        req = 0;
+    }
+}
+```
+
+Отмена — `kvadra_net_cancel(id)` (событие всё равно придёт со статусом `OS_NET_ERR_CANCELED`),
+освобождение — `kvadra_net_free(id)`; незакрытые запросы система освобождает при выгрузке модуля.
+WebSocket приложениям пока не доступен.
 
 ## Что дальше
 

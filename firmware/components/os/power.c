@@ -59,7 +59,7 @@ static void bat_log_add(uint32_t minute, int percent)
 
 /* Percent lost per hour over the last `minutes` (negative while charging), from the oldest
  * sample inside the window to the newest; NAN until the window is covered. */
-float power_drain(int minutes)
+float power_drain_span(int minutes, int *span_min)
 {
     if (s_bat_n < 2 || minutes <= 0) {
         return NAN;
@@ -76,10 +76,21 @@ float power_drain(int minutes)
         const uint32_t span = s_bat_min[newest] - s_bat_min[i];
         if (span >= (uint32_t)minutes) {
             const int dh = s_bat_pct[i] - s_bat_pct[newest];   /* positive: the level fell */
+            if (span_min) {
+                *span_min = (int)span;
+            }
             return (float)dh * 60.0f / (float)span;
         }
     }
+    if (span_min) {
+        *span_min = 0;
+    }
     return NAN;
+}
+
+float power_drain(int minutes)
+{
+    return power_drain_span(minutes, NULL);
 }
 
 static bool reg_read(uint8_t reg, uint8_t *v)

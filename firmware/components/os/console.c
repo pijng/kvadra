@@ -323,6 +323,14 @@ static void run(char *line)
                 printf("ok set\n");
                 return;
             }
+        } else {
+            /* set <key>: show the stored value, or that it was never written */
+            if (os_setting_present(arg)) {
+                printf("%s = %ld\n", arg, (long)os_setting_get(arg, 0));
+            } else {
+                printf("%s is not set\n", arg);
+            }
+            return;
         }
     } else if (!strcmp(line, "voice") && (!arg || strncmp(arg, "wake", 4))) {
         /* voice | voice log 0|1 | voice cutoff 0..255 | voice replay /storage/x.wav [stop] */
@@ -379,11 +387,24 @@ static void run(char *line)
         printf("ok assistant\n");
         return;
     } else if (!strcmp(line, "net") && arg) {
-        /* net get <url> | net ws <url> <text> */
+        /* net window | net get <url> | net ws <url> <text> */
         char *sub = arg;
         char *rest = strchr(sub, ' ');
         if (rest) {
             *rest++ = 0;
+        }
+        if (!strcmp(sub, "window") && !rest) {
+            os_net_window_t w = { 0 };
+            os_net_window(&w);
+            if (w.open && w.ms_left < 0) {
+                printf("window open, unrestricted\n");   /* station kept up: foreground or wifi_sleep=1 */
+            } else if (w.open) {
+                printf("window open, %d ms left\n", w.ms_left);
+            } else {
+                printf("window closed, next in %d ms\n", w.ms_next);
+            }
+            printf("ok net\n");
+            return;
         }
         if (!strcmp(sub, "get") && rest) {
             const size_t in_before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -458,7 +479,7 @@ static void run(char *line)
             printf("ok net\n");
             return;
         }
-        printf("err usage: net get <url> | net ws <url> <text>\n");
+        printf("err usage: net window | net get <url> | net ws <url> <text>\n");
         return;
     } else if (!strcmp(line, "alarm") && arg) {
         /* alarm list | alarm set <id> <HH:MM> [days 0..127] | alarm del <id> | alarm test <id> */
@@ -626,14 +647,19 @@ static void run(char *line)
         }
         static const int win[3] = { 10, 30, 60 };
         for (int i = 0; i < 3; i++) {
-            const float d = power_drain(win[i]);
+            int span = 0;
+            const float d = power_drain_span(win[i], &span);
             if (isnan(d)) {
                 printf("drain %d min: — (needs %d min on the battery)\n", win[i], win[i]);
             } else {
                 /* The AXP2101 has no current ADC, so the gauge over time is the measurement;
-                 * the mA figure is that slope scaled by the battery capacity. */
-                printf("drain %d min: %.1f %% per hour, ~%.0f mA at %d mAh\n", win[i], (double)d,
-                       (double)(d * (float)BAT_CAPACITY_MAH / 100.0f), BAT_CAPACITY_MAH);
+                 * the mA figure is that slope scaled by the battery capacity. One gauge step
+                 * (1 %) over the window is the resolution: 60 / span minutes per hour. */
+                printf("drain %d min: %.1f ± %.1f %% per hour over %d min, ~%.0f ± %.0f mA at %d mAh\n",
+                       win[i], (double)d, span > 0 ? 60.0 / (double)span : 0.0, span,
+                       (double)(d * (float)BAT_CAPACITY_MAH / 100.0f),
+                       span > 0 ? 60.0 * (float)BAT_CAPACITY_MAH / 100.0f / (float)span : 0.0,
+                       BAT_CAPACITY_MAH);
             }
         }
         printf("ok bat\n");

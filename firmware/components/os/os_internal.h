@@ -49,6 +49,8 @@ void power_off(void);
 void power_dump(void);
 void power_dump_range(unsigned from, unsigned to);
 float power_drain(int minutes);
+/* Same, and the window the value is based on: a 1 % gauge over 10 min is worth ±6 %/h */
+float power_drain_span(int minutes, int *span_min);
 void power_drain_reset(void);
 int power_vbat(void);
 
@@ -61,6 +63,8 @@ bool power_reg_write(unsigned reg, unsigned val);
 bool radio_present(void);
 void wifi_start(void);
 esp_err_t net_start(void);
+/* wifi.c closed a sync window: in-flight requests finish with OS_NET_ERR_WINDOW */
+void net_window_closed(void);
 void wifi_set_enabled(bool on);
 void bt_start(void);
 void bt_set_enabled(bool on);
@@ -325,6 +329,9 @@ bool lock_sleep_settled(void);
 void wifi_set_low_power(bool on);
 /* wifi.c: sleep-policy timing override for the console; false when seconds < 1 */
 bool wifi_set_sleep_timing(bool window, int seconds);
+/* wifi.c: the sync-window state of the sleep policy (os_net_window); ms_left = -1 while the
+ * station is not held to windows (screen awake, or wifi_sleep = 1) */
+void wifi_window_state(bool *open, int *ms_left, int *ms_next);
 const char *wifi_ps_name(void);
 /* voice.c: 'off' / 'listening' / 'replay' for `power stats` */
 const char *voice_state_name(void);

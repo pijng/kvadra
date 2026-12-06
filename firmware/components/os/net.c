@@ -65,6 +65,7 @@ typedef struct {
     /* completion */
     volatile bool running;
     volatile bool cancel;
+    volatile bool window_closed;        /* the sync window closed under it: OS_NET_ERR_WINDOW */
     volatile bool discard;              /* os_net_free came while running: free, no event */
     bool done;
     int status;
@@ -352,6 +353,12 @@ static void apply_headers(esp_http_client_handle_t c, char *headers)
     }
 }
 
+/* The status a cancelled request ends with: a window close is not the caller's cancel */
+static int cancel_status(const http_slot_t *r)
+{
+    return r->window_closed ? OS_NET_ERR_WINDOW : OS_NET_ERR_CANCELED;
+}
+
 static void http_finish(http_slot_t *r, uint8_t *body, size_t len, bool truncated, int status, uint32_t elapsed)
 {
     bool notify = false;
@@ -380,12 +387,19 @@ static void http_finish(http_slot_t *r, uint8_t *body, size_t len, bool truncate
 static void http_run(http_slot_t *r, uint8_t *body, size_t body_len)
 {
     const int64_t start = esp_timer_get_time();
-    const esp_http_client_method_t method = method_of(r->method);
     uint8_t *resp = NULL;
     size_t cap = 0, len = 0;
     int status = OS_NET_ERR_FAIL;
     bool truncated = false;
 
+    if (r->cancel) {
+        /* Cancelled while still in the queue: no socket work, no window to spend */
+        heap_caps_free(body);
+        http_finish(r, NULL, 0, false, cancel_status(r), 0);
+        return;
+    }
+
+    const esp_http_client_method_t method = method_of(r->method);
     if (method == HTTP_METHOD_MAX) {
         heap_caps_free(body);
         http_finish(r, NULL, 0, false, OS_NET_ERR_ARG, 0);
@@ -443,7 +457,7 @@ static void http_run(http_slot_t *r, uint8_t *body, size_t body_len)
         }
         while (resp) {
             if (r->cancel) {
-                status = OS_NET_ERR_CANCELED;
+                status = cancel_status(r);
                 break;
             }
             if ((esp_timer_get_time() - start) / 1000 > NET_DEADLINE_MS) {
@@ -491,11 +505,15 @@ static void http_run(http_slot_t *r, uint8_t *body, size_t body_len)
             }
         }
     } else if (r->cancel) {
-        status = OS_NET_ERR_CANCELED;
+        status = cancel_status(r);
     }
     esp_http_client_close(c);
     esp_http_client_cleanup(c);
     heap_caps_free(body);
+    if (r->window_closed) {
+        /* The window closed under it: the socket error is a consequence, report the cause */
+        status = OS_NET_ERR_WINDOW;
+    }
     const uint32_t elapsed = (uint32_t)((esp_timer_get_time() - start) / 1000);
     http_finish(r, resp, len, truncated, status, elapsed);
 }
@@ -671,6 +689,26 @@ static void ws_worker(void *arg)
 
 /* ---- public API ---- */
 
+void os_net_window(os_net_window_t *out)
+{
+    if (!out) {
+        return;
+    }
+    bool open = false;
+    int left = 0;
+    int next = 0;
+    wifi_window_state(&open, &left, &next);
+    if (left < 0) {
+        /* The station is not held to windows; say so only while it is actually up */
+        open = wifi_connected();
+        left = open ? -1 : 0;
+        next = 0;
+    }
+    out->open = open;
+    out->ms_left = open ? left : 0;
+    out->ms_next = open ? 0 : next;
+}
+
 int os_net_request(const char *method, const char *url, const char *headers, const void *body, size_t body_len)
 {
     if (!s_lock) {
@@ -789,6 +827,24 @@ void os_net_free(int id)
         const net_cmd_t cmd = { .type = NET_CMD_WS_WAKE, .slot = index };
         xQueueSend(s_ws_q, &cmd, 0);        /* the worker's tick picks it up if this fails */
     }
+}
+
+/* The sync window closed (wifi.c, sleep_tick): every live request is cancelled now. The worker
+ * finishes each one through http_finish with OS_NET_ERR_WINDOW, so the event still arrives. */
+void net_window_closed(void)
+{
+    if (!s_lock) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (size_t i = 0; i < NET_MAX_HTTP; i++) {
+        http_slot_t *r = &s_http[i];
+        if (r->in_use && r->running) {
+            r->window_closed = true;
+            r->cancel = true;
+        }
+    }
+    xSemaphoreGive(s_lock);
 }
 
 static int ws_open_common(const char *url, const char *headers, const char *ca_pem)

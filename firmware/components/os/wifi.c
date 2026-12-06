@@ -863,6 +863,7 @@ static void sleep_tick(int64_t now)
     }
     if (close) {
         ESP_LOGI(TAG, "sync window closed");
+        net_window_closed();            /* in-flight requests: OS_NET_ERR_WINDOW */
         if (disconnect) {
             esp_wifi_disconnect();
         }
@@ -1176,6 +1177,51 @@ bool wifi_set_sleep_timing(bool window, int seconds)
         wifi_unlock();
     }
     return true;
+}
+
+/* The background network budget (os_net_window): ms_left = -1 while the station is not held to
+ * windows (screen awake, or wifi_sleep = 1), otherwise the rest of the open window or the time
+ * until the next one. Times from the sleep policy are esp_timer_get_time(). */
+void wifi_window_state(bool *open, int *ms_left, int *ms_next)
+{
+    bool is_open = false;
+    int left = 0;
+    int next = 0;
+    if (!s_lock) {
+        if (open) {
+            *open = false;
+        }
+        if (ms_left) {
+            *ms_left = 0;
+        }
+        if (ms_next) {
+            *ms_next = 0;
+        }
+        return;
+    }
+    const int64_t now = esp_timer_get_time();
+    wifi_lock();
+    if (!s_sleep_paused) {
+        is_open = true;
+        left = -1;
+    } else if (s_window_until_us) {
+        const int64_t rest = (s_window_until_us - now) / 1000;
+        is_open = true;
+        left = rest > 0 ? (int)rest : 0;
+    } else if (s_sync_at_us) {
+        const int64_t wait = (s_sync_at_us - now) / 1000;
+        next = wait > 0 ? (int)wait : 0;
+    }
+    wifi_unlock();
+    if (open) {
+        *open = is_open;
+    }
+    if (ms_left) {
+        *ms_left = left;
+    }
+    if (ms_next) {
+        *ms_next = next;
+    }
 }
 
 /* "power stats": the PS mode in effect, "off" when the radio is not running */
