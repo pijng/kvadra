@@ -44,11 +44,10 @@ enum { WIFI_D_SSID, WIFI_D_IP, WIFI_D_SIGNAL, WIFI_D_MAC, WIFI_D_LINES };
 #define CHART_CARD_H    (CHART_TOP + CHART_CAPTION + CHART_GAP + CHART_H + CHART_BOTTOM)
 #define CHART_GAP_Y     20
 
-/* Экран «Обновление»: две строки версий, превью заметок к релизу, строка «Что нового»,
- * кнопка и полоса загрузки */
-#define OTA_NOTES_LINES 3               /* preview lines on the screen; the rest is on «Что нового» */
+/* Экран «Обновление»: строки версий и «Что нового», кнопка и полоса загрузки */
+#define OTA_GROUP_ROWS  3               /* «Сейчас», «Новая версия», «Что нового» */
 #define OTA_NOTES_TEXT_MAX 2048         /* the body ota.c keeps as-is (OTA_NOTES_MAX) */
-#define OTA_LINE_EXTRA  8               /* «• » instead of «- »: a couple of bytes per line */
+#define OTA_LINE_EXTRA  8               /* «• » and a word separator go past the source bytes */
 #define OTA_BAR_H       8
 
 /* Экран «Ассистент»: карточка адреса и PIN, пока сервер настройки запущен */
@@ -112,7 +111,6 @@ static struct {
     /* «Обновление» screen (NULL when it is not open) */
     os_node_t *ota_page, *ota_body;
     os_node_t *ota_new_value;
-    os_node_t *ota_notes[OTA_NOTES_LINES];
     os_node_t *ota_button, *ota_button_label;
     os_node_t *ota_bar_track, *ota_bar_fill;
     os_node_t *ota_footer1, *ota_footer2;
@@ -1231,52 +1229,6 @@ static void ota_notes_walk(int max_w, ota_line_cb cb, void *ctx)
     }
 }
 
-/* Preview on the screen: the first OTA_NOTES_LINES wrapped lines (gaps skipped), the last one
- * ending with «…» when the notes go on and the ellipsis fits after the last word */
-typedef struct {
-    os_node_t **nodes;
-    int count;
-} ota_preview_t;
-
-static bool ota_preview_line(void *ctx, const char *text, bool gap, bool more)
-{
-    ota_preview_t *pv = ctx;
-    if (gap) {
-        return true;
-    }
-    if (pv->count >= OTA_NOTES_LINES) {
-        return false;
-    }
-    if (pv->count == OTA_NOTES_LINES - 1 && more) {
-        const int max_w = OS_SCREEN_W - 2 * KIT_MARGIN - 2 * KIT_INSET;
-        /* text is s.ota_line, the walker's buffer: append inside it, never cut a word */
-        if (os_text_width(OS_FONT_CAPTION, s.ota_line) + os_text_width(OS_FONT_CAPTION, "…") <= max_w) {
-            strcat(s.ota_line, "…");
-            text = s.ota_line;
-        }
-    }
-    if (pv->nodes[pv->count]) {
-        os_node_set_text(pv->nodes[pv->count], text);
-    }
-    pv->count++;
-    return pv->count < OTA_NOTES_LINES;
-}
-
-/* Release notes on the «Обновление» screen: a short preview, the rest is on «Что нового» */
-static void ota_notes_fill(void)
-{
-    if (!s.ota_notes[0]) {
-        return;
-    }
-    ota_preview_t pv = { s.ota_notes, 0 };
-    ota_notes_walk(OS_SCREEN_W - 2 * KIT_MARGIN - 2 * KIT_INSET, ota_preview_line, &pv);
-    for (int i = pv.count; i < OTA_NOTES_LINES; i++) {
-        if (s.ota_notes[i]) {
-            os_node_set_text(s.ota_notes[i], "");
-        }
-    }
-}
-
 /* «Что нового»: the whole release body, one text node per wrapped line, the page scrolls */
 typedef struct {
     os_node_t *page;
@@ -1344,8 +1296,8 @@ static bool ota_online(void)
     return os_setting_get(OS_SETTING_WIFI, 0) && st.state == OS_WIFI_CONNECTED;
 }
 
-/* Screen body: versions, the notes preview, «Что нового» when the notes are there, the install
- * button, the download bar and the footer. Rebuilt when the notes appear or go away. */
+/* Screen body: the version rows and «Что нового» when the notes are there, the install button,
+ * the download bar and the footer. Rebuilt when the notes appear or go away. */
 static void ota_layout(void)
 {
     if (s.ota_body) {
@@ -1356,7 +1308,6 @@ static void ota_layout(void)
     s.ota_button = s.ota_button_label = NULL;
     s.ota_bar_track = s.ota_bar_fill = NULL;
     s.ota_footer1 = s.ota_footer2 = NULL;
-    memset(s.ota_notes, 0, sizeof(s.ota_notes));
     os_node_t *page = s.ota_body = os_node_group(s.ota_page, 0, 0);
     if (!page) {
         s.ota_has_notes = false;
@@ -1364,30 +1315,21 @@ static void ota_layout(void)
     }
     os_status_t st;
     os_get_status(&st);
-    const int row2_y = KIT_LIST_Y + KIT_ROW_H;
-    kit_group(page, KIT_LIST_Y, SYS_VER_ROWS);
-    kit_value_row(page, KIT_LIST_Y, "Сейчас", st.firmware_version);
-    s.ota_new_value = kit_value_row(page, row2_y, "Новая версия", "—");
-
-    const int line_h = os_font_height(OS_FONT_CAPTION);
-    const int notes_y = row2_y + KIT_ROW_H + OS_SPACE_XS;
-    for (int i = 0; i < OTA_NOTES_LINES; i++) {
-        s.ota_notes[i] = os_node_text(page, KIT_MARGIN + KIT_INSET, notes_y + i * line_h, OS_FONT_CAPTION,
-                                      OS_ALIGN_LEFT, KIT_SECONDARY, "");
-    }
-    int y = notes_y + OTA_NOTES_LINES * line_h;
+    const int rows = s.ota_has_notes ? OTA_GROUP_ROWS : OTA_GROUP_ROWS - 1;
+    kit_group(page, KIT_CONTENT_Y, rows);
+    kit_value_row(page, KIT_CONTENT_Y, "Сейчас", st.firmware_version);
+    s.ota_new_value = kit_value_row(page, KIT_CONTENT_Y + KIT_ROW_H, "Новая версия", "—");
     if (s.ota_has_notes) {
-        y += OS_SPACE_S;
-        kit_group(page, y, 1);
-        kit_nav_row(page, y, OS_ICON_COUNT, 0, "Что нового", NULL, ota_whats_new_tap, NULL);
-        y += KIT_ROW_H;
+        kit_nav_row(page, KIT_CONTENT_Y + 2 * KIT_ROW_H, OS_ICON_COUNT, 0, "Что нового", NULL, ota_whats_new_tap,
+                    NULL);
     }
-    const int button_y = y + OS_SPACE_S;
+    const int button_y = KIT_CONTENT_Y + rows * KIT_ROW_H + KIT_SECTION_GAP;
     s.ota_button = os_node_rect(page, KIT_MARGIN, button_y, OS_SCREEN_W - 2 * KIT_MARGIN, KIT_ROW_H, OS_RADIUS_M,
                                 KIT_ACCENT);
     os_node_on_tap(s.ota_button, ota_install_tap, NULL);
     s.ota_button_label = os_node_text(page, OS_SCREEN_W / 2, KIT_CENTER(OS_FONT_HEADLINE, button_y, KIT_ROW_H),
                                       OS_FONT_HEADLINE, OS_ALIGN_CENTER, KIT_TEXT, "Скачать и установить");
+    const int line_h = os_font_height(OS_FONT_CAPTION);
     const int bar_y = button_y + KIT_ROW_H + OS_SPACE_S;
     const int track_w = OS_SCREEN_W - 2 * KIT_MARGIN - 2 * KIT_INSET;
     s.ota_bar_track = os_node_rect(page, KIT_MARGIN + KIT_INSET, bar_y, track_w, OTA_BAR_H, OTA_BAR_H / 2, KIT_FILL);
@@ -1399,7 +1341,7 @@ static void ota_layout(void)
                                  KIT_SECONDARY, "");
 }
 
-/* «Обновление» screen: versions, notes, the install button, the download bar and the footer */
+/* «Обновление» screen: versions, «Что нового», the install button, the download bar and the footer */
 static void ota_refresh(void)
 {
     if (!s.ota_page) {
@@ -1416,7 +1358,6 @@ static void ota_refresh(void)
     if (s.ota_new_value) {
         os_node_set_text(s.ota_new_value, version[0] ? version : "—");
     }
-    ota_notes_fill();
 
     const bool online = ota_online();
     const int pct = ota_percent();
@@ -1437,6 +1378,13 @@ static void ota_refresh(void)
     }
     if (s.ota_button_label) {
         os_node_set_visible(s.ota_button_label, button);
+    }
+    const bool footer = bar || state == OS_OTA_ERROR;
+    if (s.ota_footer1) {
+        os_node_set_visible(s.ota_footer1, footer);
+    }
+    if (s.ota_footer2) {
+        os_node_set_visible(s.ota_footer2, footer);
     }
 
     const char *line1 = "", *line2 = "";
@@ -1480,7 +1428,6 @@ static void ota_closed(void)
     s.ota_button = s.ota_button_label = NULL;
     s.ota_bar_track = s.ota_bar_fill = NULL;
     s.ota_footer1 = s.ota_footer2 = NULL;
-    memset(s.ota_notes, 0, sizeof(s.ota_notes));
     s.ota_text[0] = '\0';
 }
 
