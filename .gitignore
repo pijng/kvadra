@@ -7,3 +7,6 @@ emulator/build/
 emulator/.venv/
 emulator/state/
 hw/factory_flash.bin
+
+# OTA signing keys: the private key never leaves this machine (it goes into GitHub secrets)
+keys/

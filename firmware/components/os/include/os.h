@@ -84,6 +84,7 @@ typedef enum {
     OS_EVT_WAKE_WORD,           /* wake word heard: value = averaged probability 0..255, key = the
                                    configured model's key ("andromeda"). The system opens the
                                    assistant app ("andromeda") */
+    OS_EVT_OTA,                 /* firmware update state: value = os_ota_state_t, key = error code */
     OS_EVT_WEATHER,             /* weather updated: value = temperature °C, key = "ok"|"error" */
     OS_EVT_ALARM,               /* alarm state: value = alarm id, key = "fired"|"snoozed"|"stopped" */
     OS_EVT_ASSISTANT,           /* the voice session changed state: value = os_assist_state_t,
@@ -354,6 +355,30 @@ os_node_t *os_node_wheel(os_node_t *parent, int x, int y, int w, int h, int min,
 /* Set the value without calling cb; animated springs to it (ignored while the finger holds it) */
 void os_wheel_set(os_node_t *wheel, int value, bool animated);
 int os_wheel_value(os_node_t *wheel);
+
+/* ---- firmware update (os/ota.c): GitHub releases of pijng/kvadra, ECDSA-signed ---- */
+
+typedef enum {
+    OS_OTA_IDLE = 0,
+    OS_OTA_CHECKING,
+    OS_OTA_AVAILABLE,
+    OS_OTA_DOWNLOADING,
+    OS_OTA_VERIFYING,
+    OS_OTA_DONE,
+    OS_OTA_ERROR,
+} os_ota_state_t;
+
+/* Ask GitHub for the latest release (needs Wi-Fi); progress via OS_EVT_OTA */
+esp_err_t ota_check(void);
+/* Download, verify and install the release found by ota_check, then reboot */
+esp_err_t ota_install(void);
+int ota_state(void);
+/* Version of the available release ("" when none) */
+void ota_available(char *out, size_t n);
+/* 0..100 while downloading */
+int ota_progress(void);
+/* Release notes of the available release ("" when none) */
+const char *ota_notes(void);
 
 /* ---- diagnostics: breadcrumbs that survive a reset (os/diag.c) ---- */
 

@@ -1555,6 +1555,7 @@ esp_err_t os_start(const os_config_t *config)
     assist_cfg_init();
     alarm_start();
     weather_start();
+    ota_start();
     voice_start();
     s.full = heap_caps_malloc((size_t)W * H * 2, MALLOC_CAP_SPIRAM);
     ESP_RETURN_ON_FALSE(s.full, ESP_ERR_NO_MEM, TAG, "transition picture");

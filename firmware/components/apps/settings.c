@@ -30,7 +30,8 @@
 
 enum { WIFI_D_SSID, WIFI_D_IP, WIFI_D_SIGNAL, WIFI_D_MAC, WIFI_D_LINES };
 
-/* Экран «Система»: две карточки с графиками за последние 60 с, по точке в секунду */
+/* Экран «Система»: версия и обновление, затем две карточки с графиками за последние 60 с */
+#define SYS_VER_ROWS    2               /* версия, обновление */
 #define SYS_PERF_ROWS   3               /* fps, RAM, PSRAM */
 #define SYS_DEV_ROWS    4               /* storage, battery, firmware, uptime */
 #define MEM_POINTS      60
@@ -42,6 +43,10 @@ enum { WIFI_D_SSID, WIFI_D_IP, WIFI_D_SIGNAL, WIFI_D_MAC, WIFI_D_LINES };
 #define CHART_BOTTOM    12
 #define CHART_CARD_H    (CHART_TOP + CHART_CAPTION + CHART_GAP + CHART_H + CHART_BOTTOM)
 #define CHART_GAP_Y     20
+
+/* Экран «Обновление»: две строки версий, заметки к релизу, кнопка и полоса загрузки */
+#define OTA_NOTES_LINES 3               /* the first 200 chars of the release notes (~3 lines) */
+#define OTA_BAR_H       8
 
 /* Экран «Ассистент»: карточка адреса и PIN, пока сервер настройки запущен */
 #define ASSIST_CARD_H   254
@@ -96,9 +101,19 @@ static struct {
     os_bt_device_t bt_devs[BT_DEV_MAX];
     size_t bt_dev_count;
     /* «Система» screen (NULL when it is not open) */
+    os_node_t *sys_page;
     os_node_t *sys_values[SYS_LINES];
+    os_node_t *sys_update_value;
     os_node_t *sys_ram_caption, *sys_psram_caption;
     os_node_t *sys_ram_chart, *sys_psram_chart;
+    /* «Обновление» screen (NULL when it is not open) */
+    os_node_t *ota_page;
+    os_node_t *ota_new_value;
+    os_node_t *ota_notes[OTA_NOTES_LINES];
+    os_node_t *ota_button, *ota_button_label;
+    os_node_t *ota_bar_track, *ota_bar_fill;
+    os_node_t *ota_footer1, *ota_footer2;
+    char ota_error[OS_KEY_MAX];
     /* «Ассистент» screen (NULL when it is not open) */
     os_node_t *assist_page, *assist_body;
     bool assist_running, assist_error;
@@ -212,11 +227,53 @@ static void refresh(void)
     weather_list_value();
 }
 
-/* «Система»: values and the two memory charts, once per second while the screen is open */
+/* 0..100 for the row and the bar; the download is complete while the signature is checked */
+static int ota_percent(void)
+{
+    const int state = ota_state();
+    if (state == OS_OTA_DONE) {
+        return 100;
+    }
+    const int pct = ota_progress();
+    return state == OS_OTA_VERIFYING && pct < 100 ? 100 : pct;
+}
+
+/* «Обновление» row: Проверить / Доступна X.Y.Z / Обновление… N % / Ошибка */
+static void sys_update_text(char *buf, size_t cap)
+{
+    switch (ota_state()) {
+    case OS_OTA_AVAILABLE: {
+        char version[32];
+        ota_available(version, sizeof(version));
+        snprintf(buf, cap, "Доступна %s", version);
+        break;
+    }
+    case OS_OTA_DOWNLOADING:
+    case OS_OTA_VERIFYING:
+        snprintf(buf, cap, "Обновление… %d %%", ota_percent());
+        break;
+    case OS_OTA_DONE:
+        snprintf(buf, cap, "Обновление… 100 %%");
+        break;
+    case OS_OTA_ERROR:
+        snprintf(buf, cap, "Ошибка");
+        break;
+    default:
+        snprintf(buf, cap, "Проверить");
+        break;
+    }
+}
+
+/* «Система»: values, the update row and the two memory charts, once per second while open */
 static void refresh_system(void)
 {
-    if (!s.sys_values[SYS_FPS]) {
+    if (!s.sys_page) {
         return;
+    }
+    if (s.sys_update_value) {
+        char value[TEXT_MAX];
+        sys_update_text(value, sizeof(value));
+        os_node_set_text(s.sys_update_value, value);
     }
     os_status_t st;
     os_get_status(&st);
@@ -937,9 +994,32 @@ static void open_about(os_node_t *node, void *ctx)
 
 static void system_closed(void)
 {
+    s.sys_page = NULL;
+    s.sys_update_value = NULL;
     memset(s.sys_values, 0, sizeof(s.sys_values));
     s.sys_ram_caption = s.sys_psram_caption = NULL;
     s.sys_ram_chart = s.sys_psram_chart = NULL;
+}
+
+static void open_ota(void);
+
+/* The «Обновление» row: check, or open the install screen once an update is known */
+static void sys_update_tap(os_node_t *node, void *ctx)
+{
+    (void)node;
+    (void)ctx;
+    switch (ota_state()) {
+    case OS_OTA_AVAILABLE:
+    case OS_OTA_DOWNLOADING:
+    case OS_OTA_VERIFYING:
+    case OS_OTA_DONE:
+        open_ota();
+        break;
+    default:
+        ota_check();
+        break;
+    }
+    refresh_system();
 }
 
 static void open_system(os_node_t *node, void *ctx)
@@ -952,7 +1032,19 @@ static void open_system(os_node_t *node, void *ctx)
     if (!page) {
         return;
     }
-    const int perf_y = KIT_CONTENT_Y;
+    s.sys_page = page;
+    os_status_t st;
+    os_get_status(&st);
+    const int ver_y = KIT_CONTENT_Y;
+    kit_caption(page, ver_y, "ВЕРСИЯ");
+    kit_group(page, ver_y, SYS_VER_ROWS);
+    kit_value_row(page, ver_y, "Версия", st.firmware_version);
+    s.sys_update_value = kit_value_row(page, ver_y + KIT_ROW_H, "Обновление", "");
+    os_node_t *update_row = os_node_rect(page, KIT_MARGIN, ver_y + KIT_ROW_H, OS_SCREEN_W - 2 * KIT_MARGIN,
+                                          KIT_ROW_H, 0, KIT_GROUP);
+    os_node_set_opacity(update_row, 0);
+    os_node_on_tap(update_row, sys_update_tap, NULL);
+    const int perf_y = ver_y + SYS_VER_ROWS * KIT_ROW_H + KIT_SECTION_GAP;
     kit_caption(page, perf_y, "ПРОИЗВОДИТЕЛЬНОСТЬ");
     kit_group(page, perf_y, SYS_PERF_ROWS);
     for (int i = 0; i < SYS_PERF_ROWS; i++) {
@@ -967,12 +1059,263 @@ static void open_system(os_node_t *node, void *ctx)
     const int mem_y = dev_y + SYS_DEV_ROWS * KIT_ROW_H + KIT_SECTION_GAP;
     kit_caption(page, mem_y, "ПАМЯТЬ");
     /* Used memory on the full scale (0 .. heap size, KB): the heights read as "how full" */
-    os_status_t st;
-    os_get_status(&st);
     s.sys_ram_chart = chart_card(page, mem_y, &s.sys_ram_caption, "", 0, 0, KIT_ACCENT, (int)(st.total_internal / 1024));
     s.sys_psram_chart = chart_card(page, mem_y + CHART_CARD_H + CHART_GAP_Y, &s.sys_psram_caption, "", 0, 0,
                                    KIT_GREEN, (int)(st.total_psram / 1024));
     refresh_system();
+}
+
+/* ---- «Обновление» ---- */
+
+/* First max_bytes of src, cut on a UTF-8 code-point boundary */
+static void utf8_prefix(char *out, size_t cap, const char *src, size_t max_bytes)
+{
+    size_t n = strlen(src);
+    if (n > max_bytes) {
+        n = max_bytes;
+        while (n > 0 && ((unsigned char)src[n] & 0xC0) == 0x80) {
+            n--;
+        }
+    }
+    if (n >= cap) {
+        n = cap - 1;
+    }
+    memcpy(out, src, n);
+    out[n] = '\0';
+}
+
+/* Release notes, word-wrapped into OTA_NOTES_LINES (the last line ends with … when cut) */
+static void ota_notes_fill(void)
+{
+    if (!s.ota_notes[0]) {
+        return;
+    }
+    char text[208];     /* 200 bytes of UTF-8 + the terminator */
+    utf8_prefix(text, sizeof(text), ota_notes(), 200);
+    const int max_w = OS_SCREEN_W - 2 * KIT_MARGIN - 2 * KIT_INSET;
+    const char *p = text;
+    int li = 0;
+    while (li < OTA_NOTES_LINES) {
+        while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') {
+            p++;
+        }
+        if (!*p) {
+            break;
+        }
+        char line[TEXT_MAX * 2] = "";
+        size_t len = 0;
+        while (*p) {
+            const char *word = p;
+            while (*p && *p != ' ' && *p != '\n' && *p != '\r' && *p != '\t') {
+                p++;
+            }
+            const size_t wl = (size_t)(p - word);
+            char cand[TEXT_MAX * 2];
+            if (len) {
+                snprintf(cand, sizeof(cand), "%.*s %.*s", (int)len, line, (int)wl, word);
+            } else {
+                snprintf(cand, sizeof(cand), "%.*s", (int)wl, word);
+            }
+            if (len && os_text_width(OS_FONT_CAPTION, cand) > max_w) {
+                p = word;       /* the word starts the next line */
+                break;
+            }
+            snprintf(line, sizeof(line), "%s", cand);
+            len = strlen(line);
+            while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') {
+                p++;
+            }
+            if (!*p) {
+                break;
+            }
+        }
+        if (li == OTA_NOTES_LINES - 1 && *p) {
+            char cut[TEXT_MAX * 2];
+            snprintf(cut, sizeof(cut), "%s…", line);
+            while (len && os_text_width(OS_FONT_CAPTION, cut) > max_w) {
+                do {
+                    len--;
+                } while (len && ((unsigned char)line[len] & 0xC0) == 0x80);
+                line[len] = '\0';
+                snprintf(cut, sizeof(cut), "%s…", line);
+            }
+            snprintf(line, sizeof(line), "%s", cut);
+        }
+        os_node_set_text(s.ota_notes[li], line);
+        li++;
+    }
+    for (; li < OTA_NOTES_LINES; li++) {
+        os_node_set_text(s.ota_notes[li], "");
+    }
+}
+
+/* Why the last OTA attempt failed (the event key), in words */
+static const char *ota_error_text(const char *reason, bool online)
+{
+    if (!online) {
+        return "Нет подключения к Wi-Fi";
+    }
+    if (!strcmp(reason, "release")) {
+        return "Релиз не найден или без образа.";
+    }
+    if (!strcmp(reason, "download")) {
+        return "Не удалось скачать образ.";
+    }
+    if (!strcmp(reason, "signature")) {
+        return "Подпись не совпала, образ отклонён.";
+    }
+    if (!strcmp(reason, "space")) {
+        return "Образ больше раздела обновления.";
+    }
+    if (!strcmp(reason, "flash")) {
+        return "Не удалось записать образ.";
+    }
+    if (!strcmp(reason, "memory")) {
+        return "Не хватает памяти для обновления.";
+    }
+    return "Не удалось связаться с GitHub.";
+}
+
+static bool ota_online(void)
+{
+    os_wifi_status_t st;
+    os_wifi_get_status(&st);
+    return os_setting_get(OS_SETTING_WIFI, 0) && st.state == OS_WIFI_CONNECTED;
+}
+
+/* «Обновление» screen: versions, notes, the install button, the download bar and the footer */
+static void ota_refresh(void)
+{
+    if (!s.ota_page) {
+        return;
+    }
+    const int state = ota_state();
+    char version[32];
+    ota_available(version, sizeof(version));
+    if (s.ota_new_value) {
+        os_node_set_text(s.ota_new_value, version[0] ? version : "—");
+    }
+    ota_notes_fill();
+
+    const bool online = ota_online();
+    const int pct = ota_percent();
+    const int track_w = OS_SCREEN_W - 2 * KIT_MARGIN - 2 * KIT_INSET;
+    if (s.ota_bar_fill) {
+        os_node_set_size(s.ota_bar_fill, track_w * pct / 100, OTA_BAR_H);
+    }
+    const bool bar = state == OS_OTA_DOWNLOADING || state == OS_OTA_VERIFYING || state == OS_OTA_DONE;
+    if (s.ota_bar_track) {
+        os_node_set_visible(s.ota_bar_track, bar);
+    }
+    if (s.ota_bar_fill) {
+        os_node_set_visible(s.ota_bar_fill, bar);
+    }
+    const bool button = state == OS_OTA_AVAILABLE || state == OS_OTA_ERROR;
+    if (s.ota_button) {
+        os_node_set_visible(s.ota_button, button);
+    }
+    if (s.ota_button_label) {
+        os_node_set_visible(s.ota_button_label, button);
+    }
+
+    const char *line1 = "", *line2 = "";
+    if (!online && (state == OS_OTA_IDLE || state == OS_OTA_CHECKING || state == OS_OTA_AVAILABLE)) {
+        line1 = "Нет подключения к Wi-Fi";
+    } else {
+        switch (state) {
+        case OS_OTA_CHECKING:
+            line1 = "Проверка обновлений…";
+            break;
+        case OS_OTA_DOWNLOADING:
+            line1 = "Скачивание образа…";
+            line2 = "Планшет перезагрузится сам.";
+            break;
+        case OS_OTA_VERIFYING:
+            line1 = "Проверка подписи…";
+            break;
+        case OS_OTA_DONE:
+            line1 = "Готово. Планшет перезагрузится.";
+            break;
+        case OS_OTA_ERROR:
+            line1 = ota_error_text(s.ota_error, online);
+            break;
+        default:
+            line1 = "Планшет перезагрузится";
+            break;
+        }
+    }
+    if (s.ota_footer1) {
+        os_node_set_text(s.ota_footer1, line1);
+        os_node_set_text(s.ota_footer2, line2);
+    }
+}
+
+static void ota_closed(void)
+{
+    s.ota_page = NULL;
+    s.ota_new_value = NULL;
+    s.ota_button = s.ota_button_label = NULL;
+    s.ota_bar_track = s.ota_bar_fill = NULL;
+    s.ota_footer1 = s.ota_footer2 = NULL;
+    memset(s.ota_notes, 0, sizeof(s.ota_notes));
+}
+
+static void ota_install_tap(os_node_t *node, void *ctx)
+{
+    (void)node;
+    (void)ctx;
+    if (ota_state() == OS_OTA_AVAILABLE) {
+        ota_install();
+    } else if (ota_state() == OS_OTA_ERROR) {
+        ota_check();
+    }
+    ota_refresh();
+}
+
+static void open_ota(void)
+{
+    if (s.ota_page) {
+        ota_refresh();
+        return;
+    }
+    os_node_t *page = kit_nav_push(&s.nav, "Обновление", ota_closed);
+    if (!page) {
+        return;
+    }
+    s.ota_page = page;
+    os_status_t st;
+    os_get_status(&st);
+    const int row2_y = KIT_LIST_Y + KIT_ROW_H;
+    kit_group(page, KIT_LIST_Y, SYS_VER_ROWS);
+    kit_value_row(page, KIT_LIST_Y, "Сейчас", st.firmware_version);
+    s.ota_new_value = kit_value_row(page, row2_y, "Новая версия", "—");
+
+    const int line_h = os_font_height(OS_FONT_CAPTION);
+    const int notes_y = row2_y + KIT_ROW_H + OS_SPACE_XS;
+    for (int i = 0; i < OTA_NOTES_LINES; i++) {
+        s.ota_notes[i] = os_node_text(page, KIT_MARGIN + KIT_INSET, notes_y + i * line_h, OS_FONT_CAPTION,
+                                      OS_ALIGN_LEFT, KIT_SECONDARY, "");
+    }
+    const int button_y = notes_y + OTA_NOTES_LINES * line_h + OS_SPACE_S;
+    s.ota_button = os_node_rect(page, KIT_MARGIN, button_y, OS_SCREEN_W - 2 * KIT_MARGIN, KIT_ROW_H, OS_RADIUS_M,
+                                KIT_ACCENT);
+    os_node_on_tap(s.ota_button, ota_install_tap, NULL);
+    s.ota_button_label = os_node_text(page, OS_SCREEN_W / 2, KIT_CENTER(OS_FONT_HEADLINE, button_y, KIT_ROW_H),
+                                      OS_FONT_HEADLINE, OS_ALIGN_CENTER, KIT_TEXT, "Скачать и установить");
+    const int bar_y = button_y + KIT_ROW_H + OS_SPACE_S;
+    const int track_w = OS_SCREEN_W - 2 * KIT_MARGIN - 2 * KIT_INSET;
+    s.ota_bar_track = os_node_rect(page, KIT_MARGIN + KIT_INSET, bar_y, track_w, OTA_BAR_H, OTA_BAR_H / 2, KIT_FILL);
+    s.ota_bar_fill = os_node_rect(page, KIT_MARGIN + KIT_INSET, bar_y, 0, OTA_BAR_H, OTA_BAR_H / 2, KIT_ACCENT);
+    const int footer_y = bar_y + OTA_BAR_H + OS_SPACE_S;
+    s.ota_footer1 = os_node_text(page, KIT_MARGIN + KIT_INSET, footer_y, OS_FONT_CAPTION, OS_ALIGN_LEFT,
+                                 KIT_SECONDARY, "");
+    s.ota_footer2 = os_node_text(page, KIT_MARGIN + KIT_INSET, footer_y + line_h, OS_FONT_CAPTION, OS_ALIGN_LEFT,
+                                 KIT_SECONDARY, "");
+    if (ota_state() != OS_OTA_AVAILABLE && ota_state() != OS_OTA_DOWNLOADING && ota_state() != OS_OTA_VERIFYING &&
+        ota_state() != OS_OTA_DONE) {
+        ota_check();        /* opened from «Система» before the update was found */
+    }
+    ota_refresh();
 }
 
 /* ---- Погода ---- */
@@ -1256,6 +1599,25 @@ static void event(const os_event_t *e)
         }
         if (s.wifi_detail_values[WIFI_D_SSID]) {
             wifi_detail_refresh();
+        }
+        if (s.ota_page) {
+            ota_refresh();      /* the footer follows «Нет подключения к Wi-Fi» */
+        }
+    } else if (e->id == OS_EVT_OTA) {
+        if (e->value == OS_OTA_ERROR) {
+            snprintf(s.ota_error, sizeof(s.ota_error), "%s", e->key);
+        } else {
+            s.ota_error[0] = '\0';
+        }
+        refresh_system();
+        if (e->value == OS_OTA_AVAILABLE && s.sys_page && !s.ota_page) {
+            const os_app_t *fg = os_app_foreground();
+            if (fg && !strcmp(fg->id, "settings")) {
+                open_ota();
+            }
+        }
+        if (s.ota_page) {
+            ota_refresh();
         }
     } else if (e->id == OS_EVT_WIFI_SCAN_DONE) {
         if (s.wifi_page) {

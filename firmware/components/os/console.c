@@ -20,6 +20,7 @@
 #include "driver/uart.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_attr.h"
+#include "esp_app_desc.h"
 #include "esp_heap_caps.h"
 #include "mbedtls/base64.h"
 #if CONFIG_HEAP_TASK_TRACKING
@@ -531,6 +532,30 @@ static void run(char *line)
         }
         printf("ok weather\n");
         return;
+    } else if (!strcmp(line, "ota")) {
+        /* ota [status|version|check|install] */
+        if (!arg || !strcmp(arg, "status")) {
+            char avail[16] = "";
+            ota_available(avail, sizeof(avail));
+            printf("state %d progress %d available '%s'\n", ota_state(), ota_progress(), avail);
+        } else if (!strcmp(arg, "version")) {
+            printf("%s\n", esp_app_get_description()->version);
+        } else if (!strcmp(arg, "check")) {
+            if (ota_check() != ESP_OK) {
+                printf("err ota check\n");
+                return;
+            }
+        } else if (!strcmp(arg, "install")) {
+            if (ota_install() != ESP_OK) {
+                printf("err ota install\n");
+                return;
+            }
+        } else {
+            printf("err usage: ota [status|version|check|install]\n");
+            return;
+        }
+        printf("ok ota\n");
+        return;
     } else if (!strcmp(line, "crash")) {
         /* crash [clear]: reset reason, RTC breadcrumbs, core dump image in flash */
         const bool clear = arg && !strcmp(arg, "clear");
@@ -595,7 +620,7 @@ static void run(char *line)
         printf("ok pace %d rowns %d\n", mode, row_ns);
         return;
     }
-    printf("err usage: time <unix> | tz <minutes> | pace <0|1|2> | rowns <ns> | madctl <hex> | pmu | power stats | mem | crash [clear] | shot"
+    printf("err usage: time <unix> | tz <minutes> | pace <0|1|2> | rowns <ns> | madctl <hex> | pmu | power stats | mem | ota ... | crash [clear] | shot"
            " | alarm ... | set <key> <value> | tap | swipe | wifi ... | bt [scan|list]\n");
 }
 

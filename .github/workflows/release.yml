@@ -1,0 +1,85 @@
+name: release
+
+# Firmware release: push a tag like fw-v0.6.1 (see docs/RELEASE.md).
+on:
+  push:
+    tags:
+      - 'fw-v*'
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0        # the tag message and the commit list need the whole history
+
+      - name: Check the tag matches the firmware version
+        run: |
+          version=$(sed -n 's/^set(PROJECT_VER "\(.*\)")$/\1/p' firmware/CMakeLists.txt)
+          tag="${GITHUB_REF_NAME#fw-v}"
+          if [ -z "$version" ] || [ "$version" != "$tag" ]; then
+            echo "::error::firmware/CMakeLists.txt has PROJECT_VER '${version}', the tag is '${GITHUB_REF_NAME}'"
+            exit 1
+          fi
+          echo "Releasing Kvadra $version"
+
+      - name: Build firmware and the 16 MB flash image
+        # tools/build_firmware.sh runs build_wasm_apps.py first; with no apps/ it only creates the
+        # empty /storage tree (no zig needed), then idf.py build and merge_bin -> flash_image.bin.
+        run: |
+          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/project" -w /project \
+            espressif/idf:release-v5.5 bash tools/build_firmware.sh
+
+      - name: Sign ota.bin
+        env:
+          OTA_PRIVATE_KEY: ${{ secrets.OTA_PRIVATE_KEY }}
+        run: |
+          if [ -z "$OTA_PRIVATE_KEY" ]; then
+            echo "::error::the OTA_PRIVATE_KEY secret is empty or missing (see docs/RELEASE.md)"
+            exit 1
+          fi
+          mkdir -p keys
+          printf '%s\n' "$OTA_PRIVATE_KEY" > keys/ota_private.pem
+          chmod 600 keys/ota_private.pem
+          cp firmware/build/amoled216.bin ota.bin
+          cp firmware/build/flash_image.bin flash_image.bin
+          openssl dgst -sha256 -sign keys/ota_private.pem -out ota.sig ota.bin
+          sha256sum ota.bin flash_image.bin > sha256.txt
+          cat sha256.txt
+
+      - name: Release notes
+        run: |
+          {
+            echo "## Kvadra ${GITHUB_REF_NAME#fw-v}"
+            body=$(git tag -l --format='%(contents)' "$GITHUB_REF_NAME")
+            if [ -n "$body" ]; then
+              printf '%s\n\n' "$body"
+            fi
+            echo "### Изменения"
+            prev=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+            if [ -n "$prev" ]; then
+              git log --pretty='- %s' "${prev}..${GITHUB_REF_NAME}"
+            else
+              git log --pretty='- %s' -n 30 "$GITHUB_REF_NAME"
+            fi
+          } > release_notes.md
+          cat release_notes.md
+
+      - name: Create the GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Kvadra ${{ github.ref_name }}
+          body_path: release_notes.md
+          files: |
+            ota.bin
+            ota.sig
+            flash_image.bin
+            sha256.txt

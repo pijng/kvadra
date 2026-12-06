@@ -95,6 +95,9 @@ void voice_pause(bool paused);
 void weather_start(void);
 void lock_event(const os_event_t *e);
 
+/* ---- firmware update (ota.c) ---- */
+void ota_start(void);
+
 /* ---- diagnostics (diag.c) ---- */
 /* The frame loop completed an iteration: feed the 1 Hz UI watchdog (3 s stall while awake). */
 void diag_frame_done(void);
