@@ -11,6 +11,7 @@
 #include "qemu/osdep.h"
 #include "qemu/module.h"
 #include "hw/i2c/i2c.h"
+#include "hw/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "sysemu/runstate.h"
 #include "hw/amoled216/i2c_devices.h"
@@ -47,6 +48,7 @@ struct Axp2101State {
     uint8_t regs[256];
     uint8_t ptr;
     bool addr_byte;
+    bool charger;       /* VBUS present and charging; false = running on the battery */
 };
 
 static void axp2101_set16(Axp2101State *s, uint8_t reg, uint16_t v)
@@ -139,6 +141,12 @@ static void axp2101_reset(DeviceState *dev)
     /* Die temperature: T = 22 + (7274 - raw) / 20 -> 30 C */
     axp2101_set16(s, AXP2101_ADC_TDIE_H, 7274 - 8 * 20);
     s->regs[AXP2101_BAT_PERCENT] = 80;
+    if (!s->charger) {
+        /* On the battery: no VBUS, no charging direction (the cold-boot case) */
+        s->regs[AXP2101_STATUS1] = AXP2101_STATUS1_VALUE & ~BIT(5);
+        s->regs[AXP2101_STATUS2] = 0;
+        axp2101_set16(s, AXP2101_ADC_VBUS_H, 0);
+    }
     s->ptr = 0;
     s->addr_byte = false;
 }
@@ -156,6 +164,11 @@ static const VMStateDescription vmstate_axp2101 = {
     }
 };
 
+static Property axp2101_properties[] = {
+    DEFINE_PROP_BOOL("charger", Axp2101State, charger, true),
+    DEFINE_PROP_END_OF_LIST(),
+};
+
 static void axp2101_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -165,6 +178,7 @@ static void axp2101_class_init(ObjectClass *klass, void *data)
     k->send = axp2101_send;
     k->recv = axp2101_recv;
     device_class_set_legacy_reset(dc, axp2101_reset);
+    device_class_set_props(dc, axp2101_properties);
     dc->vmsd = &vmstate_axp2101;
     dc->desc = "X-Powers AXP2101 PMU";
 }

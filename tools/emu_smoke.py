@@ -89,7 +89,7 @@ def wait_splash(log, timeout, pos):
             return pos
 
 
-def start_emulator(image, out, tag):
+def start_emulator(image, out, tag, extra=()):
     """Headless emulator on `image`; returns (process, console log, control socket, QMP socket)."""
     log = os.path.join(out, f"console{tag}.log")
     sock = os.path.join(out, f"control{tag}.sock")
@@ -97,7 +97,7 @@ def start_emulator(image, out, tag):
     open(log, "w").close()
     proc = subprocess.Popen(
         [os.path.join(ROOT, "emulator/run.sh"), "--headless", "--icount-fast", "--control", sock, "--serial", log,
-         image, "--", "-qmp", f"unix:{qmp_path},server=on,wait=off"],
+         image, "--", "-qmp", f"unix:{qmp_path},server=on,wait=off", *extra],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=open(os.path.join(out, f"qemu{tag}.log"), "w"))
     return proc, log, sock, qmp_path
@@ -557,6 +557,25 @@ def main():
                 failures.append(f"settings after reboot: got {wrong}, expected {want}")
         except Exception as e:  # noqa: BLE001
             failures.append(f"reboot: {type(e).__name__}: {e}")
+        finally:
+            stop_emulator(proc)
+
+    # A cold boot on the battery (no charger): the bar must show the level at once, not wait for
+    # a charger event. The gauge can answer 0 for a moment after power-up; the firmware retries
+    # and must not paint an empty battery.
+    if not failures:
+        proc, log, _, _ = start_emulator(image, args.out, "-battery", ("-global", "axp2101.charger=off"))
+        try:
+            _, pos = wait_for(log, r"BOOT ok", args.seconds)
+            m, pos = wait_for(log, STATS_LINE, args.seconds, pos)
+            state = stats_fields(m.group(0))
+            print(f"on battery: battery={state['battery']}")
+            if state.get("battery") != 80:
+                failures.append(f"a cold boot on the battery shows battery={state.get('battery')}, expected 80")
+            if state.get("charging") != 0:
+                failures.append(f"the board reports charging={state.get('charging')} while on the battery")
+        except Exception as e:  # noqa: BLE001
+            failures.append(f"on battery: {type(e).__name__}: {e}")
         finally:
             stop_emulator(proc)
 

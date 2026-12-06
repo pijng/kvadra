@@ -20,7 +20,9 @@
 #define PKEY_SHORT          (1u << 3)
 #define REG_BAT_PERCENT     0xA4
 #define KEY_POLL_MS         50
-#define BATTERY_POLLS       (5000 / KEY_POLL_MS)
+#define BATTERY_MS          5000
+#define BATTERY_FAST_MS     500     /* while the gauge has no reading yet */
+#define BATTERY_FAST_TRIES  20      /* 10 s of patience before a 0 % reading is taken as real */
 
 static const char *TAG = "os.power";
 static i2c_master_dev_handle_t s_dev;
@@ -56,32 +58,44 @@ static void power_task(void *arg)
     if (reg_read(REG_INTEN2, &en)) {
         reg_write(REG_INTEN2, en | PKEY_LONG | PKEY_SHORT);
     }
-    for (int n = 0;; n++) {
+    int64_t last_pub_us = 0;
+    bool have = false;          /* a reading has reached the UI */
+    int fast_left = BATTERY_FAST_TRIES;
+    int ticks = 0;              /* key polls left before the next battery read */
+    for (;;) {
         poll_keys();
-        uint8_t pct = 0, st = 0;
-        if (n % BATTERY_POLLS) {
+        if (ticks-- > 0) {
             vTaskDelay(pdMS_TO_TICKS(KEY_POLL_MS));
             continue;
         }
-        if (reg_read(REG_BAT_PERCENT, &pct)) {
-            if (reg_read(REG_STATUS2, &st)) {
-                const int percent = pct > 100 ? 100 : pct;
-                const bool charging = ((st >> 5) & 3) == 1;
-                /* The gauge jitters by a percent; while asleep every event wakes the UI loop, so
-                 * publish at most once a minute unless the charger state changed */
-                static int64_t last_pub_us;
-                const int64_t now_us = esp_timer_get_time();
-                if ((percent != s_percent || charging != s_charging) &&
-                    (charging != s_charging || now_us - last_pub_us > 60000000)) {
-                    last_pub_us = now_us;
-                    s_percent = percent;
-                    s_charging = charging;
-                    const os_event_t e = { .id = OS_EVT_BATTERY, .value = percent | (charging ? OS_BATTERY_CHARGING : 0) };
-                    os_publish(&e);
-                }
-            }
+        ticks = BATTERY_MS / KEY_POLL_MS - 1;
+        uint8_t pct = 0, st = 0;
+        if (!reg_read(REG_BAT_PERCENT, &pct) || !reg_read(REG_STATUS2, &st)) {
+            continue;
         }
-        vTaskDelay(pdMS_TO_TICKS(KEY_POLL_MS));
+        const int percent = pct > 100 ? 100 : pct;
+        const bool charging = ((st >> 5) & 3) == 1;
+        /* Right after a cold boot the gauge can answer 0 before it has a sample. A battery
+         * that is not charging and reads 0 % is not really empty, so look again soon instead
+         * of painting an empty icon; after 10 s take the reading at face value. */
+        if (!have && !charging && percent == 0 && fast_left > 0) {
+            fast_left--;
+            ticks = BATTERY_FAST_MS / KEY_POLL_MS - 1;
+            continue;
+        }
+        const int64_t now_us = esp_timer_get_time();
+        const int delta = percent - s_percent;
+        /* The first reading goes out at once, or the bar would stay blank until the charger
+         * state changed. After that only real moves: the gauge jitters by a percent, and
+         * while asleep every event wakes the UI loop. */
+        if (!have || charging != s_charging || delta >= 2 || delta <= -2 || now_us - last_pub_us > 60000000) {
+            have = true;
+            last_pub_us = now_us;
+            s_percent = percent;
+            s_charging = charging;
+            const os_event_t e = { .id = OS_EVT_BATTERY, .value = percent | (charging ? OS_BATTERY_CHARGING : 0) };
+            os_publish(&e);
+        }
     }
 }
 
