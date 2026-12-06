@@ -220,8 +220,8 @@ python -m serial.tools.miniterm /dev/cu.usbmodem* 115200   # или idf.py -C fi
 bat
 bat 94% 4100 mV charging
 (the drain below is from the last minutes on the battery)
-drain 10 min: 10.2 % per hour, ~51 mA at 500 mAh
-drain 30 min: 10.4 % per hour, ~52 mA at 500 mAh
+drain 10 min: 10.2 % per hour, ~102 mA at 1000 mAh
+drain 30 min: 10.4 % per hour, ~104 mA at 1000 mAh
 drain 60 min: — (needs 60 min on the battery)
 ```
 
@@ -229,8 +229,7 @@ drain 60 min: — (needs 60 min on the battery)
 Пока плата на батарее, раз в минуту в лог идёт строка
 `os.power: battery 90% 4050 mV uptime 25 min, drain 10.2/—/— % per hour`.
 
-Ёмкость для пересчёта в мА — `BAT_CAPACITY_MAH` в `os_internal.h` (500); уточнить по паспорту
-аккумулятора, тогда оценка мА станет точной. Средний ток = %/ч × ёмкость / 100.
+Ёмкость для пересчёта в мА — `BAT_CAPACITY_MAH` в `os_internal.h`: 1000 мАч (пакет 3,7 В 1000 мАч). Средний ток = %/ч × ёмкость / 100.
 
 Эмулятор: `-global axp2101.charger=off` — плата «от батареи», датчик в модели падает на 1 % в
 минуту, и `tools/emu_smoke.py` проверяет, что 10-минутный наклон считается как 60 %/ч.

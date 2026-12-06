@@ -52,8 +52,8 @@ float power_drain(int minutes);
 void power_drain_reset(void);
 int power_vbat(void);
 
-/* The pack this board ships with; the console turns the gauge slope into mA with it */
-#define BAT_CAPACITY_MAH 500
+/* The pack in this build (3.7 V 1000 mAh); the console turns the gauge slope into mA with it */
+#define BAT_CAPACITY_MAH 1000
 bool power_reg_write(unsigned reg, unsigned val);
 
 /* ---- radio services (wifi.c, bt.c): started by os_start, enabled by their settings ---- */

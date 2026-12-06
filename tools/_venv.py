@@ -16,6 +16,13 @@ def require(module):
     try:
         __import__(module)
     except ModuleNotFoundError:
-        if os.path.exists(VENV_PYTHON) and os.path.realpath(sys.executable) != os.path.realpath(VENV_PYTHON):
+        # The venv's python is often a symlink to the same binary as the one running us, so
+        # compare sys.prefix, not the interpreter path
+        if not _in_venv() and os.path.exists(VENV_PYTHON):
             os.execv(VENV_PYTHON, [VENV_PYTHON, *sys.argv])
         raise SystemExit(f"{module} is missing and {VENV_PYTHON} does not provide it")
+
+
+def _in_venv():
+    venv_dir = os.path.dirname(os.path.dirname(VENV_PYTHON))
+    return os.path.realpath(sys.prefix) == os.path.realpath(venv_dir)
