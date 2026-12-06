@@ -108,6 +108,9 @@ void os_publish(const os_event_t *event);
 #define OS_SETTING_BRIGHTNESS   "bright"    /* 10..255, default OS_BRIGHTNESS_DEFAULT */
 #define OS_BRIGHTNESS_DEFAULT   255
 #define OS_SETTING_WIFI         "wifi"      /* 0/1 */
+#define OS_SETTING_WIFI_SLEEP   "wifi_sleep" /* 0/1: 0 (default) = the radio goes off while the screen is
+                                             * asleep and wakes every 15 min for a 12 s sync window;
+                                             * 1 = the station stays connected all the time */
 #define OS_SETTING_BT           "bt"        /* 0/1 */
 #define OS_SETTING_VOLUME       "volume"    /* 0..100, default OS_VOLUME_DEFAULT */
 #define OS_VOLUME_DEFAULT       60

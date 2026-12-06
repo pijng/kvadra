@@ -34,8 +34,9 @@ static const char *TAG = "os.lock";
 #define UNLOCK_DISTANCE     (H / 4)
 #define UNLOCK_FLICK_PX_S   500.0f
 #define LOCK_IDLE_US        8000000     /* the lock screen goes to sleep after this */
-#define AOD_PERCENT         80          /* AOD panel brightness, % of the user's brightness */
-#define AOD_MIN_BRIGHTNESS  90
+#define AOD_PERCENT         50          /* AOD panel brightness, % of the user's: bright enough to read,
+                                         * dim enough for the battery (measured: 56 mA at 80 %, ~35 mA at 50 %) */
+#define AOD_MIN_BRIGHTNESS  60
 #define ALARM_MIN_BRIGHTNESS 90         /* the ring wakes the panel at least this bright */
 #define ALARM_RAMP_OMEGA    5.0f        /* ~1 s ramp up to the ring brightness */
 #define AOD_COLOR           OS_RGB(232, 232, 232)   /* near white (exact in RGB565) */

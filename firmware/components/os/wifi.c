@@ -55,7 +55,7 @@ typedef enum {
     CMD_CONNECT,
     CMD_SCAN,
     CMD_FORGET,
-    CMD_LOWPOWER,           /* deep modem sleep while asleep (the power saver) */
+    CMD_SLEEP,              /* asleep/awake: modem PS and the sleep policy (radio off + sync windows) */
 } wifi_cmd_type_t;
 
 typedef struct {
@@ -86,6 +86,14 @@ static bool s_connect_pending;          /* apply the config and connect again (s
 static bool s_connecting;               /* an attempt is in flight (also while DISCONNECTED) */
 static bool s_low_power;                /* WIFI_PS_MAX_MODEM between DTIMs (asleep, the power saver) */
 static int64_t s_retry_at_us;           /* next auto-reconnect (later disconnects) */
+
+/* Sleep policy (OS_SETTING_WIFI_SLEEP=0): the radio is disconnected while the screen sleeps and
+ * comes back only inside short sync windows. Times are esp_timer_get_time(). */
+static bool s_sleep_paused;             /* asleep with the radio off: a sync window reconnects */
+static int64_t s_sync_at_us;            /* when the next sync window opens (0: none) */
+static int64_t s_window_until_us;       /* nonzero while a sync window is open */
+static int64_t s_period_us = 900e6;     /* sync every 15 min */
+static int64_t s_window_us = 12e6;      /* 12 s inside a window */
 
 /* Saved networks, most recent first */
 static EXT_RAM_BSS_ATTR wifi_cred_t s_saved[MAX_SAVED];
@@ -443,6 +451,20 @@ static void handle_disconnected(const wifi_event_sta_disconnected_t *ev)
         wifi_unlock();
         return;
     }
+    if (s_sleep_paused) {
+        /* The sleep policy dropped the link on purpose (or a window attempt failed): stay off
+         * until the next sync window, no auto-reconnect in between */
+        const bool publish = s_state != OS_WIFI_DISCONNECTED;
+        s_state = OS_WIFI_DISCONNECTED;
+        s_failures = 0;
+        s_reconnect = false;
+        s_retry_at_us = 0;
+        wifi_unlock();
+        if (publish) {
+            publish_state(OS_WIFI_DISCONNECTED);
+        }
+        return;
+    }
     if (s_state == OS_WIFI_CONNECTING && reason == WIFI_REASON_ASSOC_LEAVE) {
         /* The station left the old access point to start this attempt */
         wifi_unlock();
@@ -554,6 +576,9 @@ static void cmd_enable(bool on)
         s_connect_pending = false;
         s_connecting = false;
         s_retry_at_us = 0;
+        s_sleep_paused = false;
+        s_sync_at_us = 0;
+        s_window_until_us = 0;
         s_scan_pending = false;
         s_ip[0] = 0;
         s_rssi = 0;
@@ -639,6 +664,61 @@ static void cmd_low_power(bool on)
         return;
     }
     ESP_LOGI(TAG, "power save %s modem (the station stays connected)", on ? "max" : "min");
+}
+
+/* The sleep policy, on the wifi task: the modem power save as before, then with
+ * OS_SETTING_WIFI_SLEEP=0 the station is dropped while the screen sleeps and reconnects only in
+ * short sync windows (wifi_tick). With the setting on, the station stays connected. */
+static void cmd_sleep(bool on)
+{
+    cmd_low_power(on);
+
+    const int64_t now = esp_timer_get_time();
+    if (!on) {
+        /* Awake: the link comes back at once if the sleep policy had dropped it */
+        wifi_lock();
+        const bool paused = s_sleep_paused;
+        const bool linked = s_state == OS_WIFI_CONNECTED || s_state == OS_WIFI_CONNECTING;
+        wifi_cred_t net = { 0 };
+        s_sleep_paused = false;
+        s_window_until_us = 0;
+        s_sync_at_us = 0;
+        if (paused && !linked && s_saved_count) {
+            net = s_saved[0];
+        }
+        wifi_unlock();
+        if (net.ssid[0]) {
+            ESP_LOGI(TAG, "awake: reconnecting");
+            connect_now(net.ssid, net.pass);
+        }
+        return;
+    }
+
+    if (os_setting_get(OS_SETTING_WIFI_SLEEP, 0) != 0) {
+        ESP_LOGI(TAG, "asleep: radio stays up (wifi_sleep=1)");
+        return;
+    }
+
+    bool connected;
+    int64_t period_us;
+    wifi_lock();
+    connected = s_started && s_state == OS_WIFI_CONNECTED;
+    period_us = s_period_us;
+    wifi_unlock();
+    if (!connected || ota_state() == OS_OTA_DOWNLOADING) {
+        return;             /* nothing to drop, or a download must keep the radio */
+    }
+    /* Set the pause state before the disconnect: its event may arrive first */
+    wifi_lock();
+    s_sleep_paused = true;
+    s_sync_at_us = now + period_us;
+    s_window_until_us = 0;
+    s_reconnect = false;
+    s_connect_pending = false;
+    s_retry_at_us = 0;
+    wifi_unlock();
+    esp_wifi_disconnect();
+    ESP_LOGI(TAG, "asleep: radio off, next sync in %d s", (int)(period_us / 1000000));
 }
 
 static void cmd_scan(void)
@@ -733,6 +813,59 @@ static void sntp_start(void)
         ESP_LOGW(TAG, "SNTP unavailable: %s", esp_err_to_name(err));
     } else {
         ESP_LOGI(TAG, "SNTP started");
+    }
+}
+
+/* Sync windows of the sleep policy: while the screen sleeps with the radio off, open a window
+ * every s_period_us, reconnect to the most recent saved network inside it, then drop the link
+ * again. A download (OTA) must never be cut: windows are not opened and closed mid-download. */
+static void sleep_tick(int64_t now)
+{
+    bool open = false;
+    bool close = false;
+    bool disconnect = false;
+    wifi_cred_t net = { 0 };
+    int64_t period_us;
+    int64_t window_us;
+
+    wifi_lock();
+    period_us = s_period_us;
+    window_us = s_window_us;
+    if (s_sleep_paused && !s_window_until_us && now >= s_sync_at_us) {
+        if (ota_state() != OS_OTA_DOWNLOADING) {
+            if (s_saved_count) {
+                s_window_until_us = now + window_us;
+                net = s_saved[0];
+                open = true;
+            } else {
+                s_sync_at_us = now + period_us;     /* nothing to sync, just move the deadline */
+            }
+        }
+    } else if (s_window_until_us && now >= s_window_until_us) {
+        if (ota_state() != OS_OTA_DOWNLOADING) {
+            close = true;
+            disconnect = s_state == OS_WIFI_CONNECTED || s_state == OS_WIFI_CONNECTING;
+            s_window_until_us = 0;
+            s_sync_at_us = now + period_us;
+        }
+    }
+    wifi_unlock();
+
+    if (open) {
+        bool linked;
+        wifi_lock();
+        linked = s_state == OS_WIFI_CONNECTED || s_state == OS_WIFI_CONNECTING;
+        wifi_unlock();
+        ESP_LOGI(TAG, "sync window open");
+        if (!linked) {
+            connect_now(net.ssid, net.pass);
+        }
+    }
+    if (close) {
+        ESP_LOGI(TAG, "sync window closed");
+        if (disconnect) {
+            esp_wifi_disconnect();
+        }
     }
 }
 
@@ -886,6 +1019,8 @@ static void wifi_tick(void)
         clock_set(time(NULL));
         ESP_LOGI(TAG, "time from SNTP");
     }
+
+    sleep_tick(now);
 }
 
 static void wifi_task(void *arg)
@@ -907,8 +1042,8 @@ static void wifi_task(void *arg)
             case CMD_FORGET:
                 cmd_forget(cmd.ssid);
                 break;
-            case CMD_LOWPOWER:
-                cmd_low_power(cmd.on);
+            case CMD_SLEEP:
+                cmd_sleep(cmd.on);
                 break;
             }
         }
@@ -1009,17 +1144,38 @@ void wifi_set_enabled(bool on)
     }
 }
 
-/* The power saver: deep modem sleep while asleep, min modem sleep (the IDF default) awake. The
- * station stays associated; the latency of a request grows with the DTIM interval. */
+/* The power saver: deep modem sleep while asleep, min modem sleep (the IDF default) awake, plus
+ * the sleep policy (with OS_SETTING_WIFI_SLEEP=0 the radio is off between sync windows). All of it
+ * runs on the wifi task: this only queues the command. */
 void wifi_set_low_power(bool on)
 {
     if (!s_available || !s_queue) {
         return;
     }
-    const wifi_cmd_t cmd = { .type = CMD_LOWPOWER, .on = on };
+    const wifi_cmd_t cmd = { .type = CMD_SLEEP, .on = on };
     if (xQueueSend(s_queue, &cmd, 0) != pdTRUE) {
         ESP_LOGW(TAG, "command queue full");
     }
+}
+
+/* Console ("wifi period/window <seconds>"): override the sleep-policy timing for tests */
+bool wifi_set_sleep_timing(bool window, int seconds)
+{
+    if (seconds < 1) {
+        return false;
+    }
+    if (s_lock) {
+        wifi_lock();
+    }
+    if (window) {
+        s_window_us = (int64_t)seconds * 1000000;
+    } else {
+        s_period_us = (int64_t)seconds * 1000000;
+    }
+    if (s_lock) {
+        wifi_unlock();
+    }
+    return true;
 }
 
 /* "power stats": the PS mode in effect, "off" when the radio is not running */

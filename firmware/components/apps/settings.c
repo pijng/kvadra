@@ -22,6 +22,7 @@
 #define WIFI_SCAN_MAX       24          /* scan buffer; the list shows 12 without the current net */
 #define WIFI_SCAN_EVERY_S   10
 #define WIFI_SCAN_TIMEOUT_S 8
+#define WIFI_FOOTER_H       48          /* two caption lines under the switch group */
 #define BT_DEV_MAX          16
 #define BT_SCAN_S           8
 #define BT_SCAN_TIMEOUT_S   10
@@ -82,7 +83,7 @@ static struct {
     os_node_t *wx_city_value, *wx_now_value, *wx_footer;
     int64_t wx_error_until_us;
     /* open subscreens (NULL when closed) */
-    kit_switch_t wifi, bt, mic, aod, saver, assist;
+    kit_switch_t wifi, wifi_sleep, bt, mic, aod, saver, assist;
     os_node_t *bright, *volume, *autolock_value;
     os_node_t *check[AUTOLOCK_N];
     /* Wi-Fi screen (pointers are NULL while it is not open) */
@@ -95,6 +96,7 @@ static struct {
     size_t wifi_nets_count;
     bool wifi_scanning, wifi_failed;
     int wifi_scan_ticks, wifi_scan_in;
+    int wifi_sleep_y;                   /* row y of «Wi-Fi в сне» in the current body */
     char wifi_error_ssid[33];
     char wifi_pw_title[TEXT_MAX], wifi_pw_ssid[33];
     /* Bluetooth screen (pointers are NULL while it is not open) */
@@ -213,6 +215,7 @@ static void refresh(void)
     os_node_set_text(s.bt_value, bt ? "Вкл." : "Выкл.");
     os_node_set_text(s.assist_value, os_setting_get(OS_SETTING_ASSISTANT, 1) ? "Вкл." : "Выкл.");
     kit_switch_set(&s.wifi, wifi, Y0);
+    kit_switch_set(&s.wifi_sleep, os_setting_get(OS_SETTING_WIFI_SLEEP, 0), s.wifi_sleep_y);
     kit_switch_set(&s.bt, bt, Y0);
     kit_switch_set(&s.mic, os_setting_get(OS_SETTING_MIC, 1), ROW(1));
     kit_switch_set(&s.assist, os_setting_get(OS_SETTING_ASSISTANT, 1), ASSIST_Y);
@@ -592,13 +595,17 @@ static void wifi_rebuild(void)
         s.wifi_nets[s.wifi_nets_count++] = s.wifi_scan_all[i];
     }
 
-    const int rows = linked ? 2 : 1;
+    const int rows = (linked ? 2 : 1) + 1;
     kit_group(page, Y0, rows);
     switch_row(page, Y0, "Wi-Fi", &s.wifi, OS_SETTING_WIFI);
     kit_switch_set(&s.wifi, on, Y0);
     if (linked) {
         wifi_current_row(page, ROW(1), &st);
     }
+    const int sleep_y = ROW(rows - 1);
+    switch_row(page, sleep_y, "Wi-Fi в сне", &s.wifi_sleep, OS_SETTING_WIFI_SLEEP);
+    kit_switch_set(&s.wifi_sleep, os_setting_get(OS_SETTING_WIFI_SLEEP, 0), sleep_y);
+    s.wifi_sleep_y = sleep_y;
     const int y = Y0 + rows * KIT_ROW_H;
     if (unavailable) {
         kit_footer(page, y, "Wi-Fi недоступен на этом устройстве", NULL);
@@ -609,7 +616,8 @@ static void wifi_rebuild(void)
         return;
     }
 
-    const int cap_y = y + KIT_SECTION_GAP;
+    kit_footer(page, y, "Выкл.: радио гаснет, раз в 15 мин", "на 12 с. Вкл.: связь, +68 мА.");
+    const int cap_y = y + WIFI_FOOTER_H + KIT_SECTION_GAP;
     search_caption(page, cap_y, "СЕТИ", s.wifi_scanning);
     const int list_rows = s.wifi_nets_count ? (int)s.wifi_nets_count : (s.wifi_scanning ? 0 : 1);
     if (list_rows) {
@@ -632,6 +640,8 @@ static void wifi_rebuild(void)
 static void wifi_closed(void)
 {
     s.wifi = (kit_switch_t){ 0 };
+    s.wifi_sleep = (kit_switch_t){ 0 };
+    s.wifi_sleep_y = 0;
     s.wifi_page = s.wifi_body = NULL;
     s.wifi_scanning = false;
     s.wifi_failed = false;
@@ -953,7 +963,7 @@ static void open_display(os_node_t *node, void *ctx)
     kit_group(page, SAVER_Y, 1);
     switch_row(page, SAVER_Y, "Экономия в AOD", &s.saver, OS_SETTING_AOD_SAVER);
     kit_footer(page, SAVER_Y + KIT_ROW_H, "Реже обновляет экран, ниже частота",
-               "процессора. Wi-Fi остаётся подключён.");
+               "процессора. Wi-Fi — по «Wi-Fi в сне».");
     refresh();
 }
 

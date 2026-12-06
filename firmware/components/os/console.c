@@ -120,8 +120,18 @@ static void run(char *line)
             }
         } else if (!strncmp(arg, "forget ", 7)) {
             os_wifi_forget(arg + 7);
+        } else if (!strncmp(arg, "period ", 7) || !strncmp(arg, "window ", 7)) {
+            /* wifi period/window <seconds>: sleep-policy timing, for battery tests */
+            const bool window = arg[0] == 'w';
+            const int s = (int)strtol(arg + 7, NULL, 10);
+            if (!wifi_set_sleep_timing(window, s)) {
+                printf("err wifi %s <seconds>\n", window ? "window" : "period");
+                return;
+            }
+            printf("ok wifi %s %d\n", window ? "window" : "period", s);
+            return;
         } else {
-            printf("err usage: wifi [status|scan|list|join <ssid> [pass]|forget <ssid>]\n");
+            printf("err usage: wifi [status|scan|list|join <ssid> [pass]|forget <ssid>|period <s>|window <s>]\n");
             return;
         }
         printf("ok wifi\n");
@@ -665,7 +675,7 @@ static void run(char *line)
         return;
     }
     printf("err usage: time <unix> | tz <minutes> | pace <0|1|2> | rowns <ns> | madctl <hex> | pmu | power stats | mem | ota ... | crash [clear] | shot"
-           " | alarm ... | set <key> <value> | tap | swipe | wifi ... | bt [scan|list]\n");
+           " | alarm ... | set <key> <value> | tap | swipe | wifi [period|window <s>] ... | bt [scan|list]\n");
 }
 
 /* Bytes from one line source into its line buffer; runs complete lines */

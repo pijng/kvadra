@@ -323,6 +323,8 @@ void frame_power_stats(char *buf, size_t len);
 bool lock_sleep_settled(void);
 /* wifi.c: deep modem sleep while asleep; the PS mode name for `power stats` */
 void wifi_set_low_power(bool on);
+/* wifi.c: sleep-policy timing override for the console; false when seconds < 1 */
+bool wifi_set_sleep_timing(bool window, int seconds);
 const char *wifi_ps_name(void);
 /* voice.c: 'off' / 'listening' / 'replay' for `power stats` */
 const char *voice_state_name(void);
