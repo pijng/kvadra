@@ -5,7 +5,7 @@
 
 Signs the app image with keys/ota_private.pem (`openssl dgst -sha256 -sign`, so the signature is
 a DER SEQUENCE of two INTEGERs, 68..72 bytes — the format the firmware expects) and writes
-`<image>.sig` next to it. Prints the SHA-256 of the image. Release the .bin as `ota.bin` and the
+`<stem>.sig` next to it (ota.bin → ota.sig). Prints the SHA-256 of the image. Release the .bin as `ota.bin` and the
 .sig as `ota.sig` on the GitHub release tagged `fw-vX.Y.Z`, where X.Y.Z is PROJECT_VER in
 firmware/CMakeLists.txt: the board compares that tag with the running version, and after the
 download it reads the image's own version and refuses an image whose version does not match.
@@ -35,7 +35,9 @@ def main():
         sys.exit(f"no such image: {args.image}")
     if not os.path.isfile(args.key):
         sys.exit(f"no such key: {args.key} (the OTA private key is not in the repository)")
-    out = args.output or args.image + ".sig"
+    # <stem>.sig so an image named ota.bin yields ota.sig, the asset name the firmware downloads
+    stem = args.image[:-4] if args.image.endswith(".bin") else args.image
+    out = args.output or stem + ".sig"
 
     with open(args.image, "rb") as f:
         digest = hashlib.sha256(f.read()).hexdigest()
