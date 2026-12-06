@@ -5,24 +5,29 @@ description: Verify firmware on the real AMOLED-2.16 board — flash the app, dr
 
 # Verify on the real board
 
-The board is connected at `/dev/cu.usbmodem*` (usually `/dev/cu.usbmodem21401`). Host Python
-with pyserial + PIL: `emulator/.venv/bin/python`. `tools/console.py` and `tools/shot.py` take
-the first matching port.
+The board is connected at `/dev/cu.usbmodem*`; the number changes on reconnect (21401, 21201, …),
+so always glob. Host Python with pyserial + PIL: `emulator/.venv/bin/python`. `tools/console.py`
+and `tools/shot.py` take the first matching port. Opening the port resets the board (DTR/RTS):
+a command sent right after opening runs before the services are up — `sleep 8` after a connect
+before `tools/console.py …` (`CONSOLE_WAIT` only extends how long the reply is read).
 
 ## Build and flash
 
 ```bash
 tools/build_firmware.sh
 # success = last line "Wrote .../firmware/build/flash_image.bin (16777216 bytes)"
-source ~/esp/esp-idf/export.sh
-cd firmware/build && python -m esptool --chip esp32s3 --port /dev/cu.usbmodem21401 -b 921600 \
-    write_flash 0x30000 amoled216.bin        # app only, keeps NVS + /storage, ~25 s incl. boot
+tools/flash.sh          # app at 0x30000 + otadata erase, ~25 s incl. boot, keeps NVS + /storage
+tools/flash.sh --full   # whole 16 MB image: wipes NVS and /storage
 ```
 
+- `tools/flash.sh` erases otadata (0xf000, 0x2000) as well, so the slot just written boots — after
+  an OTA the board otherwise boots the other slot and looks unchanged. `PORT=/dev/cu.usbmodem…` to
+  pick one when several match.
+- `--full` only when the partition table or first-boot contents change.
+- Never flash while an OTA download or a battery measurement is running: a flash resets the board
+  and wipes the drain history (%/h needs unbroken time on the battery).
 - If the `Wrote .../flash_image.bin` line is missing the build FAILED — do not flash, even if
   later steps ran. `fatal: No names found` is harmless.
-- Full image (`0x0 firmware/build/flash_image.bin`) only when the partition table or first-boot
-  contents change; it erases NVS and /storage.
 - After editing `firmware/sdkconfig.defaults`: `rm firmware/sdkconfig` then build.
 
 ## Console commands (`tools/console.py <cmd>`, answer ends `ok …` / `err …`)
@@ -32,11 +37,15 @@ cd firmware/build && python -m esptool --chip esp32s3 --port /dev/cu.usbmodem214
 | `time <unix>`, `tz <minutes>` | clock/RTC (UTC) and zone; `tools/set_time.py` |
 | `madctl <hex>`, `pace 0..2`, `rowns <ns>` | panel orientation, frame write pacing |
 | `pmu` | AXP2101 registers |
-| `set <key> <value>` | any system setting as the UI would; `set autolock 0` before a long tap/shot session (the board locks after 60 s and taps then hit the lock screen), restore with `set autolock 60` |
+| `bat`, `bat clear` | battery %, mV, charging; `drain <win> min: D ± R %/h over N min, ~mA at 1000 mAh` (± = one gauge step over the window); the history freezes while charging, so read the last on-battery slope while plugged or unplug → wait ≥10 min → plug → read; `bat clear` resets it |
+| `regs <from> <to>`, `pmuw <reg> <val>` | raw AXP2101 read/write (hex) — e.g. `pmuw 30 ff` enables every ADC channel |
+| `net window` | background sync window: `open, unrestricted` / `open, N ms left` / `closed, next in N ms` (see OS_EVT_WIFI / Wi-Fi sleep) |
+| `set <key> <value>` | any system setting as the UI would; `set <key>` alone echoes the stored value or `not set`; `set autolock 0` before a long tap/shot session (the board locks after 60 s and taps then hit the lock screen), restore with `set autolock 60` |
 | `mem` | internal / DMA / PSRAM: free, largest, min, total |
 | `tap x y`, `swipe x0 y0 x1 y1 [ms]` | synthetic touch through the real touch queue |
 | `shot` | screen as base64; `tools/shot.py out.png` writes a PNG (~1 s) |
 | `wifi [status\|scan\|list\|join <ssid> [pass]\|forget <ssid>]` | Wi-Fi service |
+| `wifi period <s>`, `wifi window <s>` | sleep-policy timing: sync-window period and length (default 15 min / 12 s) — for battery tests |
 | `bt [scan\|list]` | BLE address/scan (scan lasts 8 s) |
 
 UI loop: `tap`/`swipe` by screenshot coordinates, then

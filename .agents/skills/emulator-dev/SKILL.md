@@ -37,6 +37,12 @@ QEMU = Espressif fork pinned in `emulator/qemu.pin`, built into `emulator/build/
 - `cst9220.c`: reports at the scan cadence (100 Hz), lift reported on the next scan.
 - `axp2101.c` (battery 80 %, charging), `pcf85063.c` RTC, `qmi8658.c`, `es_codecs.c`, `esp32s3_i2c.c`,
   `esp32s3_gpspi.c` (inline completion), `esp32s3_gpio_full.c`.
+  - QOM bool property `charger` (default true): `-global axp2101.charger=off` boots on the
+    battery — no VBUS (ADC 0, STATUS1 VBUS bit clear) and STATUS2 = 0, so charging direction 00.
+    In that mode the fuel gauge (0xA4) falls 1 % per guest minute (counted from VM start), so
+    drain tests take minutes, not hours.
+  - The device has no current channel: the ADC block is vbat/TS/VBUS/VSYS/TDIE only, and the gauge
+    is the only meter — firmware must derive mA from %/h, not from a current register.
 - Control socket commands live in `board.c ctl_command()`; keep `help` text in sync and document
   new ones in README (Russian) and `emulator-verify`.
 

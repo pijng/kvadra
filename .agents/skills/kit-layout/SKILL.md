@@ -29,6 +29,10 @@ Unless the task says otherwise: **do not run builds, tests, the emulator or form
   `KIT_CENTER(font, y, h)`. Icons: `os_icon_size()`; centre as `(box - size) / 2`.
 - Touch targets ≥ 56 px (`OS_TOUCH_MIN`); a whole row is the tap target (invisible rect, opacity
   0, `os_node_on_tap`). Nothing interactive closer than 20 px to the left edge.
+- Home gesture zone: the shell takes every touch at y ≥ `OS_SCREEN_H - HOME_ZONE` (440) before
+  the app sees it. Nothing tappable may sit below 440 — keep the last button's bottom ≤ 440, or
+  use `kit_nav_push_compact` / a shorter layout. This once made the update install button
+  unreachable.
 - Content must end above y 452 unless the page scrolls (it does inside `kit_screen`), but the
   first screenful should show the important rows.
 
@@ -37,6 +41,13 @@ Unless the task says otherwise: **do not run builds, tests, the emulator or form
 Do not hand-place a back link. `kit_screen_in` shortens the label to «Назад» and then to the
 chevron alone when it would reach the centred compact title (gap 12 px); the tap area stays at
 least 100 px wide. Give the correct previous screen title so the label is right.
+
+## Compact screens
+
+`kit_nav_push_compact(nav, title, closed)` is `kit_nav_push` without the large title: same
+push/pop animation and `closed` callback, the header keeps «‹ Назад» and the title on one line,
+and the first group goes at `KIT_COMPACT_Y` (120). Use it for short screens that must fit one
+page — the update screen has one group and its install button ends above 440.
 
 ## Rules
 

@@ -32,6 +32,10 @@ python3 tools/emu_smoke.py --out /tmp/smoke 2>&1 | grep -E 'FAIL|PASS|torn|drag|
   then reboots from that flash to check persistence. Artifacts (PPM shots, console log) in `--out`.
 - Checks: boot, 60 fps loop, idle draws nothing, drag at 60 fps with every frame < 16.6 ms,
   `torn=0`, gestures and app flows via `STATS` fields, pixel colours of key widgets.
+- A second emulator then boots on the battery (`-global axp2101.charger=off`) and asserts
+  `battery=80` right after boot (a cold boot must show the level without a charger event) and
+  `drain 60 %/h` after 10 guest minutes — the model's gauge falls 1 %/min. Under `--icount-fast`
+  guest time runs ~10× faster than real, so those 10 guest minutes cost ~1 min.
 - When UI layout changes, update coordinates in `tools/emu_smoke.py` — read the screenshot to
   get them; never guess. Prefer expectations that are robust to ±1 touch sample.
 - Home screen: Settings icon (128, 132), Часы icon (352, 132); the bottom row of the 2×2 page
@@ -59,7 +63,7 @@ Then `read /tmp/amoled216-capture/sheet.png` (contact sheet) or single `NN_name.
 - Boot shows a splash first; the tools wait for `splash=0` in STATS (`--splash` captures it).
 - Motion problems (jitter, hooks, bounces): measure per-frame positions — see `animation-debug`.
 
-## Control socket (`help` lists all)
+## Control socket (`help` lists all; one command per line)
 
 `touch down|move X Y`, `touch up`, `tap X Y [MS]`, `swipe X0 Y0 X1 Y1 MS`,
 `key pwr|pwr-long|boot-down|boot-up` (PWR short: sleep/wake, long: power menu; the power off capsule ends QEMU via AXP2101 0x10 bit 0), `shot PATH.ppm`, `stats`, `spi-cut` (fault: the next display band is cut short as when the chip's GDMA falls behind — SPI stops with OUTFIFO_EMPTY_ERR, no TOTAL_EOF), `scale K`, `window N`.

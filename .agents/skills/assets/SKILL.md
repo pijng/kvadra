@@ -13,17 +13,22 @@ emulator/.venv/bin/python tools/gen_assets.py   # needs Pillow (in emulator/.ven
 tools/build_firmware.sh
 ```
 
+Regeneration is deterministic: after adding entries the diff contains only those entries; churn
+elsewhere means the generator or an input changed, not the build.
+
 ## Fonts
 
 - Source: `firmware/assets/fonts/GolosText.ttf` (variable weight 400–900, SIL OFL 1.1, license
   in `OFL.txt` next to it). Chosen by the user; keep it.
 - `FONTS` table (sized for a desk gadget seen from 50–70 cm, ~1.4x phone sizes in mm):
-  CAPTION 20/500, STATUS 22/600, BODY 26/400, HEADLINE 26/600, TITLE 38/700, LARGE 64/600.
-  Adding a size costs flash (LARGE alone ~145 KB). Line height at runtime: `os_font_height()`.
+  CAPTION 20/500, STATUS 22/600, BODY 26/400, HEADLINE 26/600, SUBTITLE 32/600, TITLE 38/700,
+  LARGE 64/600. One size per role: no runtime scaling anywhere — icons blit 1:1 and text is a
+  pre-rendered mask. Adding a size costs flash (LARGE alone ~145 KB). Line height at runtime:
+  `os_font_height()`.
 - `CHARSET`: ASCII, Cyrillic А–я, Ёё and listed symbols (° « » — – − ‹ › … № • · × € ₽).
   Characters outside it render as `?` — add them here and regenerate.
 - Glyphs: FreeType at the exact size, 4-bit alpha, positioned on the baseline; text nodes take
-  UTF-8. Do not scale fonts at runtime — add a size instead.
+  UTF-8. If a screen needs another size, add it to the table — do not scale.
 - If text looks broken in the emulator, first check the screenshot (`shot`) at 1:1: the firmware
   output is exact; window scaling lives in the emulator (`co5300.c` area resampling, Retina `hidpi`).
 
@@ -37,6 +42,10 @@ tools/build_firmware.sh
 - Weights: Bold for line glyphs (Wi‑Fi arcs, Bluetooth, chevrons), Fill for solid ones
   (microphone, sun, speaker, app glyphs). Regular is too thin at these sizes.
 - One enum per size: status bar 24–26, Control Center 34–36, rows 24–30, app glyphs 64.
+- Weather has two parallel sets in the same order: `OS_ICON_W_SUN`..`OS_ICON_W_DRIZZLE` at 26 px
+  and the same names with `_LARGE` at 36 px. `lock.c` static-asserts that both stay contiguous,
+  so a new condition goes into both sets. AOD uses the large set, the lock screen and rows the
+  small one.
 
 ### Add a Phosphor glyph (codepoint recipe)
 
