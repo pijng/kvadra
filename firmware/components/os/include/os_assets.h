@@ -60,23 +60,14 @@ typedef enum {
     OS_ICON_CLOCK,   /* 64x64 */
     OS_ICON_ALARM_SMALL,   /* 26x26 */
     OS_ICON_TRASH,   /* 26x26 */
-    OS_ICON_W_SUN,   /* 26x26 */
-    OS_ICON_W_MOON,   /* 26x26 */
-    OS_ICON_W_PARTLY,   /* 26x26 */
-    OS_ICON_W_CLOUD,   /* 26x26 */
-    OS_ICON_W_FOG,   /* 26x26 */
-    OS_ICON_W_RAIN,   /* 26x26 */
-    OS_ICON_W_SNOW,   /* 26x26 */
-    OS_ICON_W_STORM,   /* 26x26 */
-    OS_ICON_W_DRIZZLE,   /* 26x26 */
-    OS_ICON_W_SUN_LARGE,   /* 36x36 */
-    OS_ICON_W_MOON_LARGE,   /* 36x36 */
-    OS_ICON_W_PARTLY_LARGE,   /* 36x36 */
-    OS_ICON_W_CLOUD_LARGE,   /* 36x36 */
-    OS_ICON_W_FOG_LARGE,   /* 36x36 */
-    OS_ICON_W_RAIN_LARGE,   /* 36x36 */
-    OS_ICON_W_SNOW_LARGE,   /* 36x36 */
-    OS_ICON_W_STORM_LARGE,   /* 36x36 */
-    OS_ICON_W_DRIZZLE_LARGE,   /* 36x36 */
+    OS_ICON_W_SUN,   /* 36x36 */
+    OS_ICON_W_MOON,   /* 36x36 */
+    OS_ICON_W_PARTLY,   /* 36x36 */
+    OS_ICON_W_CLOUD,   /* 36x36 */
+    OS_ICON_W_FOG,   /* 36x36 */
+    OS_ICON_W_RAIN,   /* 36x36 */
+    OS_ICON_W_SNOW,   /* 36x36 */
+    OS_ICON_W_STORM,   /* 36x36 */
+    OS_ICON_W_DRIZZLE,   /* 36x36 */
     OS_ICON_COUNT
 } os_icon_t;

@@ -85,7 +85,7 @@ code uses `os_net_window()`; `OS_NET_ERR_WINDOW` (-7) = cut by the window closin
 ## Lock screen and AOD
 
 AOD brightness = `AOD_PERCENT` 50 % of the user's, floor `AOD_MIN_BRIGHTNESS` 60 (100/255 at
-user 201); weather is two rows: 36 px `OS_ICON_W_*_LARGE` icon + `OS_FONT_SUBTITLE` 32/600
+user 201); weather is two rows on both the lock screen and the AOD: 36 px `OS_ICON_W_*` icon + `OS_FONT_SUBTITLE` 32/600
 degrees, `OS_FONT_HEADLINE` 26 condition, `AOD_COLOR`; measured AOD + Wi-Fi + mic draw
 35 ± 5 mA (≈ 28 h on 1000 mAh).
 

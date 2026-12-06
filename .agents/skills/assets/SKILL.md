@@ -42,10 +42,8 @@ elsewhere means the generator or an input changed, not the build.
 - Weights: Bold for line glyphs (Wi‑Fi arcs, Bluetooth, chevrons), Fill for solid ones
   (microphone, sun, speaker, app glyphs). Regular is too thin at these sizes.
 - One enum per size: status bar 24–26, Control Center 34–36, rows 24–30, app glyphs 64.
-- Weather has two parallel sets in the same order: `OS_ICON_W_SUN`..`OS_ICON_W_DRIZZLE` at 26 px
-  and the same names with `_LARGE` at 36 px. `lock.c` static-asserts that both stay contiguous,
-  so a new condition goes into both sets. AOD uses the large set, the lock screen and rows the
-  small one.
+- Weather is one set, `OS_ICON_W_SUN`..`OS_ICON_W_DRIZZLE`, at 36 px — the lock screen and the AOD
+  use it against `OS_FONT_SUBTITLE`; `lock.c` static-asserts it stays contiguous and in code order.
 
 ### Add a Phosphor glyph (codepoint recipe)
 

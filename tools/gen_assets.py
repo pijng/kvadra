@@ -166,26 +166,16 @@ ICONS = [
     ("OS_ICON_CLOCK", 64, 64, phosphor("clock", "fill")),
     ("OS_ICON_ALARM_SMALL", 26, 26, phosphor("alarm", "bold")),
     ("OS_ICON_TRASH", 26, 26, phosphor("trash", "bold")),
-    # weather (lock screen line: 26 px; a future widget: 64 px)
-    ("OS_ICON_W_SUN", 26, 26, phosphor("sun", "bold")),
-    ("OS_ICON_W_MOON", 26, 26, phosphor("moon-stars", "bold")),
-    ("OS_ICON_W_PARTLY", 26, 26, phosphor("cloud-sun", "bold")),
-    ("OS_ICON_W_CLOUD", 26, 26, phosphor("cloud", "bold")),
-    ("OS_ICON_W_FOG", 26, 26, phosphor("cloud-fog", "bold")),
-    ("OS_ICON_W_RAIN", 26, 26, phosphor("cloud-rain", "bold")),
-    ("OS_ICON_W_SNOW", 26, 26, phosphor("cloud-snow", "bold")),
-    ("OS_ICON_W_STORM", 26, 26, phosphor("cloud-lightning", "bold")),
-    ("OS_ICON_W_DRIZZLE", 26, 26, phosphor("drop", "bold")),
-    # the same weather set larger, for the always-on display (36 px)
-    ("OS_ICON_W_SUN_LARGE", 36, 36, phosphor("sun", "bold")),
-    ("OS_ICON_W_MOON_LARGE", 36, 36, phosphor("moon-stars", "bold")),
-    ("OS_ICON_W_PARTLY_LARGE", 36, 36, phosphor("cloud-sun", "bold")),
-    ("OS_ICON_W_CLOUD_LARGE", 36, 36, phosphor("cloud", "bold")),
-    ("OS_ICON_W_FOG_LARGE", 36, 36, phosphor("cloud-fog", "bold")),
-    ("OS_ICON_W_RAIN_LARGE", 36, 36, phosphor("cloud-rain", "bold")),
-    ("OS_ICON_W_SNOW_LARGE", 36, 36, phosphor("cloud-snow", "bold")),
-    ("OS_ICON_W_STORM_LARGE", 36, 36, phosphor("cloud-lightning", "bold")),
-    ("OS_ICON_W_DRIZZLE_LARGE", 36, 36, phosphor("drop", "bold")),
+    # weather, one set for the lock screen and the AOD (36 px against SUBTITLE 32)
+    ("OS_ICON_W_SUN", 36, 36, phosphor("sun", "bold")),
+    ("OS_ICON_W_MOON", 36, 36, phosphor("moon-stars", "bold")),
+    ("OS_ICON_W_PARTLY", 36, 36, phosphor("cloud-sun", "bold")),
+    ("OS_ICON_W_CLOUD", 36, 36, phosphor("cloud", "bold")),
+    ("OS_ICON_W_FOG", 36, 36, phosphor("cloud-fog", "bold")),
+    ("OS_ICON_W_RAIN", 36, 36, phosphor("cloud-rain", "bold")),
+    ("OS_ICON_W_SNOW", 36, 36, phosphor("cloud-snow", "bold")),
+    ("OS_ICON_W_STORM", 36, 36, phosphor("cloud-lightning", "bold")),
+    ("OS_ICON_W_DRIZZLE", 36, 36, phosphor("drop", "bold")),
 ]
 
 
