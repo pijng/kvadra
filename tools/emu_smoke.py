@@ -403,23 +403,29 @@ def main():
 
         # Apps: the Settings icon (128,132). Settings is a list of sections whose rows start at
         # KIT_LIST_Y 160 and are KIT_ROW_H 68 high, groups 24 px apart: Wi-Fi 194, Bluetooth 262,
-        # Ассистент 354, Погода 422, Экран 514, Звук 582, Система 674, Об устройстве 742. The
+        # Экран 354, Звук 422, Ассистент 514, Погода 582, Система 674, Об устройстве 742. The
         # content is 680 px (last row bottom 776 - content origin 96); with END_PAD 16 and the
         # 28 px safe-area gap over the 384 px viewport it scrolls up to 680 + 16 + 28 - 384 =
-        # 340 px, so at the end Экран shows at 514 - 340 = 174, Звук at 582 - 340 = 242 and
-        # Система at 674 - 340 = 334.
+        # 340 px, so at the end Ассистент shows at 514 - 340 = 174, Погода at 582 - 340 = 242
+        # and Система at 674 - 340 = 334.
         expect("tap 128 132", {"app": "settings", "running": 1}, "the icon opens Settings")
         ctl.call("shot " + os.path.join(args.out, "settings_main.ppm"))
-        # «Погода» (row centre 422) opens its screen; no network in the emulator, so it shows
-        # «Нет данных» — the step only asserts that the screen opens
-        expect("tap 240 422", {"app": "settings"}, "the Погода row opens the weather screen")
-        path = os.path.join(args.out, "settings_weather.ppm")
+        # «Звук» (row centre 422) is visible without scrolling
+        expect("tap 240 422", {"app": "settings"}, "the Звук row opens the sound screen")
+        expect("tap 240 294", {"app": "settings", "mic": 0}, "the Microphone row turns the microphone off")
+        path = os.path.join(args.out, "settings_sound.ppm")
         ctl.call(f"shot {path}")
+        expect_pixel(path, 400, 294, (255, 255, 255), "Sound shows the microphone off (knob on the left)")
+        # Control Center works over an app, and the app sees the change made there
+        expect("swipe 240 4 240 400 300", {"app": "settings", "shade": CC}, "Control Center opens over an app")
+        expect("tap 72 384", {"app": "settings", "shade": CC, "mic": 1}, "the microphone button over an app")
+        expect("tap 240 450", {"app": "settings", "shade": 0}, "a tap on empty glass closes it over an app")
+        path = os.path.join(args.out, "settings_after_shade.ppm")
+        ctl.call(f"shot {path}")
+        expect_pixel(path, 390, 294, (48, 209, 88), "Settings follows the change made in Control Center")
         expect("tap 60 72", {"app": "settings"}, "the back link returns to the section list")
-        # Экран spans 480..548, so it is past the 384 px viewport while the list is at offset 0:
-        # scroll it to the 340 px end, where the row shows at 174
-        ui_after("swipe 240 420 240 120 400")                           # scroll the list to its end
-        ui_after("tap 240 174")                                          # Экран
+        # «Экран» spans 320..388 (centre 354), also visible at offset 0
+        expect("tap 240 354", {"app": "settings"}, "the Экран row opens the display screen")
         # Brightness slider (row centre y 226): at 255 the knob is at x 381; 288 px of travel for
         # 245 steps, so 29 px to the left is ~230
         got = ui_after("swipe 381 226 352 226 300")
@@ -437,27 +443,14 @@ def main():
                "a tap on a pushed screen does not move the slider of the screen under it")
         ui_after("tap 60 72")
         expect("tap 60 72", {"app": "settings"}, "the back link returns to the list")
-        # Звук (row centre 582) is past the 384 px viewport: the list is scrolled to its 340 px
-        # end, where the row shows at 582 - 340 = 242
+        # «Погода» (centre 582) is past the 384 px viewport: at the 340 px end it shows at 242
         ui_after("swipe 240 420 240 120 400")                           # scroll the list to its end
-        ui_after("tap 240 242")                                          # Звук
-        expect("tap 240 294", {"app": "settings", "mic": 0}, "the Microphone row turns the microphone off")
-        path = os.path.join(args.out, "settings_sound.ppm")
+        expect("tap 240 242", {"app": "settings"}, "the Погода row opens the weather screen")
+        path = os.path.join(args.out, "settings_weather.ppm")
         ctl.call(f"shot {path}")
-        expect_pixel(path, 400, 294, (255, 255, 255), "Sound shows the microphone off (knob on the left)")
-        # Control Center works over an app, and the app sees the change made there
-        expect("swipe 240 4 240 400 300", {"app": "settings", "shade": CC}, "Control Center opens over an app")
-        expect("tap 72 384", {"app": "settings", "shade": CC, "mic": 1}, "the microphone button over an app")
-        expect("tap 240 450", {"app": "settings", "shade": 0}, "a tap on empty glass closes it over an app")
-        path = os.path.join(args.out, "settings_after_shade.ppm")
-        ctl.call(f"shot {path}")
-        expect_pixel(path, 390, 294, (48, 209, 88), "Settings follows the change made in Control Center")
         expect("swipe 4 240 300 240 300", {"app": "settings", "running": 1}, "swipe from the left edge goes back a screen")
         expect("swipe 4 240 300 240 300", {"app": "launcher", "running": 1}, "on the first screen it goes home")
-        # The System screen is now the last section row of Settings. Its row sits at y 640
-        # (centre 674) in the list; the list scrolls to a 340 px offset (END_PAD + the 28 px
-        # safe-area gap), so the row is tapped at y 674 - 340 = 334. The memory charts fill once
-        # per second under it.
+        # «Система» (centre 674): at the 340 px end it shows at 334
         expect("tap 128 132", {"app": "settings", "running": 1}, "Settings comes back without a restart")
         ui_after("swipe 240 420 240 120 400")                           # scroll the list to its end
         expect("tap 240 334", {"app": "settings"}, "the Система row opens the system screen")

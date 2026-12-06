@@ -2,7 +2,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 # Firmware version (shown in System, used by OTA to compare images)
-set(PROJECT_VER "0.6.6")
+set(PROJECT_VER "0.6.7")
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 # Build only the components reachable from main.

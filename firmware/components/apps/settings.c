@@ -1597,14 +1597,15 @@ static void create(os_node_t *root)
     kit_group(page, y1, 2);
     s.wifi_value = kit_nav_row(page, y1, OS_ICON_ROW_WIFI, PLAQUE_BLUE, "Wi-Fi", "", open_wifi, NULL);
     s.bt_value = kit_nav_row(page, y1 + KIT_ROW_H, OS_ICON_ROW_BT, PLAQUE_BLUE, "Bluetooth", "", open_bt, NULL);
+    /* Display and sound come before the assistant: they are what people change most often */
     const int y2 = y1 + 2 * KIT_ROW_H + OS_SPACE_L;
     kit_group(page, y2, 2);
-    s.assist_value = kit_nav_row(page, y2, OS_ICON_MIC, PLAQUE_INDIGO, "Ассистент", "", open_assistant, NULL);
-    s.weather_value = kit_nav_row(page, y2 + KIT_ROW_H, OS_ICON_W_SUN, PLAQUE_BLUE, "Погода", "", open_weather, NULL);
+    kit_nav_row(page, y2, OS_ICON_ROW_DISPLAY, PLAQUE_INDIGO, "Экран", "", open_display, NULL);
+    kit_nav_row(page, y2 + KIT_ROW_H, OS_ICON_ROW_SOUND, PLAQUE_RED, "Звук", "", open_sound, NULL);
     const int y3 = y2 + 2 * KIT_ROW_H + OS_SPACE_L;
     kit_group(page, y3, 2);
-    kit_nav_row(page, y3, OS_ICON_ROW_DISPLAY, PLAQUE_INDIGO, "Экран", "", open_display, NULL);
-    kit_nav_row(page, y3 + KIT_ROW_H, OS_ICON_ROW_SOUND, PLAQUE_RED, "Звук", "", open_sound, NULL);
+    s.assist_value = kit_nav_row(page, y3, OS_ICON_MIC, PLAQUE_INDIGO, "Ассистент", "", open_assistant, NULL);
+    s.weather_value = kit_nav_row(page, y3 + KIT_ROW_H, OS_ICON_W_SUN, PLAQUE_BLUE, "Погода", "", open_weather, NULL);
     const int y4 = y3 + 2 * KIT_ROW_H + OS_SPACE_L;
     kit_group(page, y4, 2);
     kit_nav_row(page, y4, OS_ICON_ROW_INFO, PLAQUE_INDIGO, "Система", "", open_system, NULL);
