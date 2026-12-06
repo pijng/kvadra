@@ -601,6 +601,45 @@ static void run(char *line)
 #endif
         printf("ok mem\n");
         return;
+    } else if (!strcmp(line, "bat")) {
+        int pct;
+        bool charging;
+        power_get(&pct, &charging);
+        printf("bat %d%% %d mV %s\n", pct, power_vbat(), charging ? "charging" : "on battery");
+        if (charging) {
+            printf("(the drain below is from the last minutes on the battery)\n");
+        }
+        static const int win[3] = { 10, 30, 60 };
+        for (int i = 0; i < 3; i++) {
+            const float d = power_drain(win[i]);
+            if (isnan(d)) {
+                printf("drain %d min: — (needs %d min on the battery)\n", win[i], win[i]);
+            } else {
+                /* The AXP2101 has no current ADC, so the gauge over time is the measurement;
+                 * the mA figure is that slope scaled by the battery capacity. */
+                printf("drain %d min: %.1f %% per hour, ~%.0f mA at %d mAh\n", win[i], (double)d,
+                       (double)(d * (float)BAT_CAPACITY_MAH / 100.0f), BAT_CAPACITY_MAH);
+            }
+        }
+        printf("ok bat\n");
+        return;
+    } else if (!strcmp(line, "pmuw") && arg) {
+        unsigned reg = 0, val = 0;
+        if (sscanf(arg, "%x %x", &reg, &val) == 2 && power_reg_write(reg, val)) {
+            printf("ok pmuw %02x=%02x\n", reg, val);
+        } else {
+            printf("err usage: pmuw <reg hex> <value hex>\n");
+        }
+        return;
+    } else if (!strcmp(line, "regs") && arg) {
+        unsigned from = 0, to = 0;
+        if (sscanf(arg, "%x %x", &from, &to) == 2) {
+            power_dump_range(from, to);
+            printf("ok regs\n");
+        } else {
+            printf("err usage: regs <from hex> <to hex>\n");
+        }
+        return;
     } else if (!strcmp(line, "pmu")) {
         power_dump();
         printf("ok pmu\n");

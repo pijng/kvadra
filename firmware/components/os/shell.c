@@ -1447,10 +1447,11 @@ void shell_stats(char *buf, size_t len)
     int percent;
     bool charging;
     power_get(&percent, &charging);
-    snprintf(buf, len, "splash=%d shade=%d wifi=%ld bt=%ld mic=%ld volume=%ld app=%s running=%d switcher=%d cards=%d page=%d battery=%d charging=%d bright=%ld",
+    snprintf(buf, len, "splash=%d shade=%d wifi=%ld bt=%ld mic=%ld volume=%ld app=%s running=%d switcher=%d cards=%d page=%d battery=%d charging=%d drain=%.1f bright=%ld",
              splash_active() ? 1 : 0, (int)lroundf(s.open.x), (long)os_setting_get(OS_SETTING_WIFI, 0), (long)os_setting_get(OS_SETTING_BT, 0),
              (long)os_setting_get(OS_SETTING_MIC, 1), (long)os_setting_get(OS_SETTING_VOLUME, OS_VOLUME_DEFAULT),
              os_app_foreground()->id, s.nrun, s.sw_open ? 1 : 0, s.ncards, pager_first_page(), percent, charging ? 1 : 0,
+             (double)(isnan(power_drain(30)) ? -1.0f : power_drain(30)),
              (long)os_setting_get(OS_SETTING_BRIGHTNESS, OS_BRIGHTNESS_DEFAULT));
     const size_t n = strlen(buf);
     if (n + 1 < len) {

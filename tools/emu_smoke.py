@@ -574,6 +574,13 @@ def main():
                 failures.append(f"a cold boot on the battery shows battery={state.get('battery')}, expected 80")
             if state.get("charging") != 0:
                 failures.append(f"the board reports charging={state.get('charging')} while on the battery")
+            # The gauge falls 1 % a minute in the model, so after ten guest minutes the 10 min
+            # drain must be 60 %/h: the AXP2101 has no current ADC, this slope is the meter
+            m, _ = wait_for(log, r"uptime (\d+) min, drain ([\d.]+)/", 240)
+            if int(m.group(1)) < 10 or abs(float(m.group(2)) - 60.0) > 1.0:
+                failures.append(f"drain after {m.group(1)} min is {m.group(2)} %/h, expected 60 at 10 min")
+            else:
+                print(f"drain: {m.group(2)} %/h after {m.group(1)} guest minutes")
         except Exception as e:  # noqa: BLE001
             failures.append(f"on battery: {type(e).__name__}: {e}")
         finally:

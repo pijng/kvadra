@@ -47,6 +47,13 @@ power_key_t power_take_key(void);
 void power_off(void);
 /* Print the charger registers (service console "pmu") */
 void power_dump(void);
+void power_dump_range(unsigned from, unsigned to);
+float power_drain(int minutes);
+int power_vbat(void);
+
+/* The pack this board ships with; the console turns the gauge slope into mA with it */
+#define BAT_CAPACITY_MAH 500
+bool power_reg_write(unsigned reg, unsigned val);
 
 /* ---- radio services (wifi.c, bt.c): started by os_start, enabled by their settings ---- */
 /* The chip has a radio (false in the emulator: no factory MAC) */

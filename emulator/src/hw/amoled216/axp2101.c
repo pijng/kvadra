@@ -9,6 +9,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/timer.h"
 #include "qemu/module.h"
 #include "hw/i2c/i2c.h"
 #include "hw/qdev-properties.h"
@@ -118,11 +119,22 @@ static int axp2101_send(I2CSlave *i2c, uint8_t data)
     return 0;
 }
 
+/* The gauge falls while the board runs on the battery: 1 % a minute, so a test can watch the
+ * drain over a few minutes of guest time instead of an hour of the real thing. */
+#define AXP2101_BAT_DROP_NS (60LL * NANOSECONDS_PER_SECOND)
+
 static uint8_t axp2101_recv(I2CSlave *i2c)
 {
     Axp2101State *s = AXP2101(i2c);
+    const uint8_t reg = s->ptr++;
 
-    return s->regs[s->ptr++];
+    if (!s->charger && reg == AXP2101_BAT_PERCENT) {
+        const int64_t elapsed = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        const int drop = (int)(elapsed / AXP2101_BAT_DROP_NS);
+        const int v = s->regs[AXP2101_BAT_PERCENT] - drop;
+        return v > 0 ? v : 0;
+    }
+    return s->regs[reg];
 }
 
 static void axp2101_reset(DeviceState *dev)

@@ -2,6 +2,7 @@
  * AXP2101 PMU: battery (fuel gauge and charger state, every few seconds), the PWR key (its IRQ
  * line is not wired: the IRQ status is polled every 50 ms) and power off.
  */
+#include <math.h>
 #include <stdio.h>
 
 #include "board.h"
@@ -24,11 +25,56 @@
 #define BATTERY_FAST_MS     500     /* while the gauge has no reading yet */
 #define BATTERY_FAST_TRIES  20      /* 10 s of patience before a 0 % reading is taken as real */
 
+/* Drain history: one entry a minute, two hours. The AXP2101 has no current ADC (its ADC block
+ * is vbat, TS, vbus, vsys, tdie only), so the fuel gauge over time is the one systemic battery
+ * measurement this board has. */
+#define BAT_LOG             120
+#define BAT_LOG_US          60000000
+
 static const char *TAG = "os.power";
 static i2c_master_dev_handle_t s_dev;
 static volatile int s_percent = -1;
 static volatile bool s_charging;
 static volatile uint32_t s_keys;            /* PKEY_* presses not yet taken */
+static uint32_t s_bat_min[BAT_LOG];         /* minutes since boot of each sample */
+static int8_t s_bat_pct[BAT_LOG];           /* gauge at that minute */
+static int s_bat_n;                         /* samples stored, up to BAT_LOG */
+static int s_bat_head;                      /* next slot to write */
+
+static void bat_log_add(uint32_t minute, int percent)
+{
+    s_bat_min[s_bat_head] = minute;
+    s_bat_pct[s_bat_head] = (int8_t)percent;
+    s_bat_head = (s_bat_head + 1) % BAT_LOG;
+    if (s_bat_n < BAT_LOG) {
+        s_bat_n++;
+    }
+}
+
+/* Percent lost per hour over the last `minutes` (negative while charging), from the oldest
+ * sample inside the window to the newest; NAN until the window is covered. */
+float power_drain(int minutes)
+{
+    if (s_bat_n < 2 || minutes <= 0) {
+        return NAN;
+    }
+    const int newest = (s_bat_head + BAT_LOG - 1) % BAT_LOG;
+    if (s_bat_pct[newest] < 0) {
+        return NAN;
+    }
+    for (int back = s_bat_n - 1; back >= 0; back--) {
+        const int i = (s_bat_head + BAT_LOG - 1 - back) % BAT_LOG;
+        if (s_bat_pct[i] < 0) {
+            continue;
+        }
+        const uint32_t span = s_bat_min[newest] - s_bat_min[i];
+        if (span >= (uint32_t)minutes) {
+            const int dh = s_bat_pct[i] - s_bat_pct[newest];   /* positive: the level fell */
+            return (float)dh * 60.0f / (float)span;
+        }
+    }
+    return NAN;
+}
 
 static bool reg_read(uint8_t reg, uint8_t *v)
 {
@@ -39,6 +85,15 @@ static bool reg_write(uint8_t reg, uint8_t v)
 {
     const uint8_t b[2] = { reg, v };
     return i2c_master_transmit(s_dev, b, 2, 50) == ESP_OK;
+}
+
+static int bat_mv(void)
+{
+    uint8_t h = 0, l = 0;
+    if (!reg_read(0x34, &h) || !reg_read(0x35, &l)) {
+        return 0;
+    }
+    return ((h & 0x3F) << 8) | l;
 }
 
 static void poll_keys(void)
@@ -88,6 +143,28 @@ static void power_task(void *arg)
         /* The first reading goes out at once, or the bar would stay blank until the charger
          * state changed. After that only real moves: the gauge jitters by a percent, and
          * while asleep every event wakes the UI loop. */
+        /* One history entry a minute, only while on the battery: the charge curve would pollute
+         * the slope, and freezing the history lets «bat» be read after plugging the cable in.
+         * While on the battery the trend also goes to the log, so it can be followed without
+         * polling the console. */
+        static uint32_t last_log_min = UINT32_MAX;
+        const uint32_t minute = (uint32_t)(now_us / BAT_LOG_US);
+        if (!charging && minute != last_log_min) {
+            last_log_min = minute;
+            bat_log_add(minute, percent);
+            {
+                char d10[12] = "—", d30[12] = "—", d60[12] = "—";
+                const float v[3] = { power_drain(10), power_drain(30), power_drain(60) };
+                char *out[3] = { d10, d30, d60 };
+                for (int i = 0; i < 3; i++) {
+                    if (!isnan(v[i])) {
+                        snprintf(out[i], sizeof(d10), "%.1f", (double)v[i]);
+                    }
+                }
+                ESP_LOGI(TAG, "battery %d%% %d mV uptime %u min, drain %s/%s/%s %% per hour",
+                         percent, bat_mv(), (unsigned)minute, d10, d30, d60);
+            }
+        }
         if (!have || charging != s_charging || delta >= 2 || delta <= -2 || now_us - last_pub_us > 60000000) {
             have = true;
             last_pub_us = now_us;
@@ -112,6 +189,11 @@ void power_start(void)
     }
 }
 
+int power_vbat(void)
+{
+    return s_dev ? bat_mv() : 0;
+}
+
 void power_get(int *percent, bool *charging)
 {
     *percent = s_percent;
@@ -129,6 +211,24 @@ void power_off(void)
     uint8_t v;
     if (s_dev && reg_read(REG_COMMON_CFG, &v)) {
         reg_write(REG_COMMON_CFG, v | 1);
+    }
+}
+
+bool power_reg_write(unsigned reg, unsigned val)
+{
+    return s_dev && reg > 0xFF ? false : reg_write((uint8_t)reg, (uint8_t)val);
+}
+
+void power_dump_range(unsigned from, unsigned to)
+{
+    if (!s_dev || from > 0xFF || to > 0xFF || from > to) {
+        printf("err range\n");
+        return;
+    }
+    for (unsigned r = from; r <= to; r++) {
+        uint8_t v = 0;
+        const bool ok = reg_read((uint8_t)r, &v);
+        printf("reg %02x = %02x%s\n", r, v, ok ? "" : " (read failed)");
     }
 }
 
