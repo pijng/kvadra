@@ -8,9 +8,15 @@ panel byte order (big-endian); this script decodes them to a PNG.
 """
 import base64
 import glob
+import os
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _venv import require  # noqa: E402
+
+require("serial")
+require("PIL")
 import serial
 from PIL import Image
 

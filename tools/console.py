@@ -9,6 +9,10 @@ import os
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _venv import require  # noqa: E402
+
+require("serial")
 import serial
 
 port = sorted(glob.glob("/dev/cu.usbmodem*"))[0]

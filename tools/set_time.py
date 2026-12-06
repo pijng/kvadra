@@ -7,9 +7,15 @@ Sends `time <unix seconds>` (UTC) and, with --tz, the time zone offset east of U
 (default on the device: 180, Moscow). Needs pyserial (the ESP-IDF environment has it).
 """
 import argparse
+import sys
 import glob
+import os
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _venv import require  # noqa: E402
+
+require("serial")
 import serial
 
 
