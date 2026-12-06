@@ -49,6 +49,7 @@ enum { WIFI_D_SSID, WIFI_D_IP, WIFI_D_SIGNAL, WIFI_D_MAC, WIFI_D_LINES };
 #define OTA_NOTES_TEXT_MAX 2048         /* the body ota.c keeps as-is (OTA_NOTES_MAX) */
 #define OTA_LINE_EXTRA  8               /* «• » and a word separator go past the source bytes */
 #define OTA_BAR_H       8
+#define OTA_BUTTON_GAP  40              /* group bottom to the install button (the button ends above 440) */
 
 /* Экран «Ассистент»: карточка адреса и PIN, пока сервер настройки запущен */
 #define ASSIST_CARD_H   254
@@ -1316,14 +1317,16 @@ static void ota_layout(void)
     os_status_t st;
     os_get_status(&st);
     const int rows = s.ota_has_notes ? OTA_GROUP_ROWS : OTA_GROUP_ROWS - 1;
-    kit_group(page, KIT_CONTENT_Y, rows);
-    kit_value_row(page, KIT_CONTENT_Y, "Сейчас", st.firmware_version);
-    s.ota_new_value = kit_value_row(page, KIT_CONTENT_Y + KIT_ROW_H, "Новая версия", "—");
+    kit_group(page, KIT_COMPACT_Y, rows);
+    kit_value_row(page, KIT_COMPACT_Y, "Сейчас", st.firmware_version);
+    s.ota_new_value = kit_value_row(page, KIT_COMPACT_Y + KIT_ROW_H, "Новая версия", "—");
     if (s.ota_has_notes) {
-        kit_nav_row(page, KIT_CONTENT_Y + 2 * KIT_ROW_H, OS_ICON_COUNT, 0, "Что нового", NULL, ota_whats_new_tap,
+        kit_nav_row(page, KIT_COMPACT_Y + 2 * KIT_ROW_H, OS_ICON_COUNT, 0, "Что нового", NULL, ota_whats_new_tap,
                     NULL);
     }
-    const int button_y = KIT_CONTENT_Y + rows * KIT_ROW_H + KIT_SECTION_GAP;
+    /* Below the group, and always ending above y 440: the shell takes every touch there for the
+     * home gesture, so a button that reached into it would be unreachable */
+    const int button_y = KIT_COMPACT_Y + rows * KIT_ROW_H + OTA_BUTTON_GAP;
     s.ota_button = os_node_rect(page, KIT_MARGIN, button_y, OS_SCREEN_W - 2 * KIT_MARGIN, KIT_ROW_H, OS_RADIUS_M,
                                 KIT_ACCENT);
     os_node_on_tap(s.ota_button, ota_install_tap, NULL);
@@ -1449,7 +1452,7 @@ static void open_ota(void)
         ota_refresh();
         return;
     }
-    os_node_t *page = kit_nav_push(&s.nav, "Обновление", ota_closed);
+    os_node_t *page = kit_nav_push_compact(&s.nav, "Обновление", ota_closed);
     if (!page) {
         return;
     }

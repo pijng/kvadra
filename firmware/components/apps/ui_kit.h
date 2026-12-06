@@ -20,6 +20,7 @@
 #define KIT_TITLE_Y     94              /* large title (OS_FONT_TITLE, 38 px) */
 #define KIT_CONTENT_Y   192             /* first group: below the large title and a section caption */
 #define KIT_LIST_Y      160             /* first group right under the large title (no caption) */
+#define KIT_COMPACT_Y   (KIT_NAV_BOTTOM + OS_SPACE_L)   /* first group of a compact page (no large title) */
 #define KIT_ROW_H       68
 #define KIT_SECTION_GAP 52              /* from the end of a group to the next group (with caption) */
 #define KIT_SWITCH_W    64
@@ -35,27 +36,31 @@ static inline void kit_back_tap(os_node_t *node, void *ctx)
     os_app_home();
 }
 
-/* One screen: black background, fixed header (back link, compact title that fades in once the
- * large title has scrolled away) over a scroll view. Returns the page to build on: screen
- * coordinates when not scrolled; it already holds the large title. */
+/* Taps that hit nothing else must not reach the screen below */
 static inline void kit_swallow_tap(os_node_t *node, void *ctx)
 {
     (void)node;
     (void)ctx;
 }
 
-static inline os_node_t *kit_screen_in(os_node_t *screen, const char *title, const char *back_label,
-                                       os_tap_cb_t back, void *back_ctx)
+/* One screen: black background, fixed header (back link and compact title) over a scroll view.
+ * With large_title the page also holds the large title, and the compact one fades in once it has
+ * scrolled away; without it the title is compact only. Returns the page to build on: screen
+ * coordinates when not scrolled. */
+static inline os_node_t *kit_screen_build_in(os_node_t *screen, const char *title, const char *back_label,
+                                             os_tap_cb_t back, void *back_ctx, bool large_title)
 {
     /* The background takes the taps that hit nothing else: they must not reach the screen below */
     os_node_on_tap(os_node_rect(screen, 0, 0, OS_SCREEN_W, OS_SCREEN_H, 0, KIT_BG), kit_swallow_tap, NULL);
     os_node_t *scroll = os_node_scroll(screen, 0, KIT_NAV_BOTTOM, OS_SCREEN_W, OS_SCREEN_H - KIT_NAV_BOTTOM);
     os_node_t *page = os_node_group(os_scroll_content(scroll), 0, -KIT_NAV_BOTTOM);
-    os_node_text(page, KIT_MARGIN, KIT_TITLE_Y, OS_FONT_TITLE, OS_ALIGN_LEFT, KIT_TEXT, title);
+    if (large_title) {
+        os_node_text(page, KIT_MARGIN, KIT_TITLE_Y, OS_FONT_TITLE, OS_ALIGN_LEFT, KIT_TEXT, title);
+    }
 
     const int nav_y = OS_SAFE_TOP + 4;
-    /* iOS: the back label must end before the compact title (centred, it shows once scrolled);
-     * a long one becomes «Назад», and without room for that only the chevron stays */
+    /* iOS: the back label must end before the compact title (centred); a long one becomes
+     * «Назад», and without room for that only the chevron stays */
     const int title_left = OS_SCREEN_W / 2 - os_text_width(OS_FONT_HEADLINE, title) / 2 - 12;
     if (KIT_MARGIN + 24 + os_text_width(OS_FONT_HEADLINE, back_label) > title_left) {
         back_label = KIT_MARGIN + 24 + os_text_width(OS_FONT_HEADLINE, "Назад") <= title_left ? "Назад" : "";
@@ -70,9 +75,17 @@ static inline os_node_t *kit_screen_in(os_node_t *screen, const char *title, con
     os_node_on_tap(tap, back, back_ctx);
     os_node_t *compact = os_node_group(screen, OS_SCREEN_W / 2, KIT_CENTER(OS_FONT_HEADLINE, nav_y, 40));
     os_node_text(compact, 0, 0, OS_FONT_HEADLINE, OS_ALIGN_CENTER, KIT_TEXT, title);
-    /* The large title (94..142) passes under the header bottom between offsets ~25 and ~45 */
-    os_scroll_link_opacity(scroll, compact, 25, 45);
+    if (large_title) {
+        /* The large title (94..142) passes under the header bottom between offsets ~25 and ~45 */
+        os_scroll_link_opacity(scroll, compact, 25, 45);
+    }
     return page;
+}
+
+static inline os_node_t *kit_screen_in(os_node_t *screen, const char *title, const char *back_label,
+                                       os_tap_cb_t back, void *back_ctx)
+{
+    return kit_screen_build_in(screen, title, back_label, back, back_ctx, true);
 }
 
 /* A single-screen app: "‹ Назад" goes home */
@@ -108,7 +121,7 @@ static inline os_node_t *kit_nav_root(kit_nav_t *nav, os_node_t *root, const cha
 
 /* Push a screen; its back link is labelled with the previous title. closed (optional) runs when
  * it is popped, before its nodes are freed. Returns its page. */
-static inline os_node_t *kit_nav_push(kit_nav_t *nav, const char *title, void (*closed)(void))
+static inline os_node_t *kit_nav_push_in(kit_nav_t *nav, const char *title, void (*closed)(void), bool large_title)
 {
     if (nav->depth >= KIT_NAV_DEPTH) {
         return NULL;
@@ -117,10 +130,24 @@ static inline os_node_t *kit_nav_push(kit_nav_t *nav, const char *title, void (*
     nav->screen[d] = os_node_group(nav->root, OS_SCREEN_W, 0);
     nav->title[d] = title;
     nav->closed[d] = closed;
-    os_node_t *page = kit_screen_in(nav->screen[d], title, nav->title[d - 1], kit_nav_back_tap, nav);
+    os_node_t *page = kit_screen_build_in(nav->screen[d], title, nav->title[d - 1], kit_nav_back_tap, nav,
+                                          large_title);
     os_node_animate_pos(nav->screen[d], 0, 0, NULL, NULL);
     os_node_animate_pos(nav->screen[d - 1], -OS_SCREEN_W / 3, 0, NULL, NULL);
     return page;
+}
+
+static inline os_node_t *kit_nav_push(kit_nav_t *nav, const char *title, void (*closed)(void))
+{
+    return kit_nav_push_in(nav, title, closed, true);
+}
+
+/* Push a screen without the large title: the header keeps only «‹ Назад» and the title on one
+ * line, and the first group goes at KIT_COMPACT_Y, so a short screen fits on one page. The
+ * animation and closed callback are those of kit_nav_push. Returns its page. */
+static inline os_node_t *kit_nav_push_compact(kit_nav_t *nav, const char *title, void (*closed)(void))
+{
+    return kit_nav_push_in(nav, title, closed, false);
 }
 
 static inline void kit_nav_free(os_node_t *node, void *ctx)
