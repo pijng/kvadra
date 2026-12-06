@@ -25,6 +25,7 @@ FONTS = [
     ("OS_FONT_STATUS", 22, 600),    # status bar
     ("OS_FONT_BODY", 26, 400),      # text, row labels, values
     ("OS_FONT_HEADLINE", 26, 600),  # buttons, "‹ Назад", compact titles
+    ("OS_FONT_SUBTITLE", 32, 600),  # the AOD weather reading, between the date and a title
     ("OS_FONT_TITLE", 38, 700),     # large screen titles
     ("OS_FONT_LARGE", 64, 600),     # big numbers
     ("OS_FONT_CLOCK", 136, 600, "0123456789: "),  # lock screen clock (digits only)
@@ -175,6 +176,16 @@ ICONS = [
     ("OS_ICON_W_SNOW", 26, 26, phosphor("cloud-snow", "bold")),
     ("OS_ICON_W_STORM", 26, 26, phosphor("cloud-lightning", "bold")),
     ("OS_ICON_W_DRIZZLE", 26, 26, phosphor("drop", "bold")),
+    # the same weather set larger, for the always-on display (36 px)
+    ("OS_ICON_W_SUN_LARGE", 36, 36, phosphor("sun", "bold")),
+    ("OS_ICON_W_MOON_LARGE", 36, 36, phosphor("moon-stars", "bold")),
+    ("OS_ICON_W_PARTLY_LARGE", 36, 36, phosphor("cloud-sun", "bold")),
+    ("OS_ICON_W_CLOUD_LARGE", 36, 36, phosphor("cloud", "bold")),
+    ("OS_ICON_W_FOG_LARGE", 36, 36, phosphor("cloud-fog", "bold")),
+    ("OS_ICON_W_RAIN_LARGE", 36, 36, phosphor("cloud-rain", "bold")),
+    ("OS_ICON_W_SNOW_LARGE", 36, 36, phosphor("cloud-snow", "bold")),
+    ("OS_ICON_W_STORM_LARGE", 36, 36, phosphor("cloud-lightning", "bold")),
+    ("OS_ICON_W_DRIZZLE_LARGE", 36, 36, phosphor("drop", "bold")),
 ]
 
 

@@ -73,10 +73,13 @@ typedef enum { ACT_NONE, ACT_POWER_OFF, ACT_RESTART } action_t;
  * The AOD layout is two rows instead: the icon with «+2°» over the condition («Ясно») */
 #define WEATHER_ICONS       9           /* OS_ICON_W_SUN .. OS_ICON_W_DRIZZLE, in that order */
 _Static_assert(OS_ICON_W_DRIZZLE - OS_ICON_W_SUN == WEATHER_ICONS - 1, "weather icons are contiguous");
+_Static_assert(OS_ICON_W_DRIZZLE_LARGE - OS_ICON_W_SUN_LARGE == WEATHER_ICONS - 1,
+               "large weather icons are contiguous and in the same order");
 
 typedef struct {
     os_node_t *group, *text, *text2, *icon[WEATHER_ICONS];
-    int iw, ih;                 /* icon size: all OS_ICON_W_* are 26x26 */
+    int iw, ih;                 /* icon size of the set in use (26 or 36 px) */
+    os_icon_t base;             /* first icon of the set: OS_ICON_W_SUN or OS_ICON_W_SUN_LARGE */
     bool aod;                   /* AOD layout: «+2°» beside the icon, the condition centred below */
 } weather_line_t;
 
@@ -190,19 +193,21 @@ static int weather_icon_index(uint8_t code)
 
 static void weather_line_create(os_node_t *parent, weather_line_t *l, bool aod)
 {
-    const os_font_t font = aod ? OS_FONT_HEADLINE : OS_FONT_BODY;
+    const os_font_t font = aod ? OS_FONT_SUBTITLE : OS_FONT_BODY;
+    l->base = aod ? OS_ICON_W_SUN_LARGE : OS_ICON_W_SUN;
     const os_color_t color = aod ? AOD_COLOR : OS_COLOR_SECONDARY;
     l->aod = aod;
     l->group = os_node_group(parent, W / 2, WEATHER_Y);
     l->text = os_node_text(l->group, 0, 0, font, OS_ALIGN_LEFT, color, "");
     if (aod) {
-        /* The condition under the icon + temperature row, in the AOD date style */
-        l->text2 = os_node_text(l->group, 0, os_font_height(font), font, OS_ALIGN_CENTER, color, "");
+        /* The condition under the icon + temperature row, in the AOD date style: the reading is
+         * SUBTITLE, the condition stays HEADLINE like the date above it */
+        l->text2 = os_node_text(l->group, 0, os_font_height(font), OS_FONT_HEADLINE, OS_ALIGN_CENTER, color, "");
     }
-    os_icon_size(OS_ICON_W_SUN, &l->iw, &l->ih);
+    os_icon_size(l->base, &l->iw, &l->ih);
     const int top = (os_font_height(font) - l->ih) / 2;
     for (int i = 0; i < WEATHER_ICONS; i++) {
-        l->icon[i] = os_node_icon(l->group, 0, top, (os_icon_t)(OS_ICON_W_SUN + i), color);
+        l->icon[i] = os_node_icon(l->group, 0, top, (os_icon_t)(l->base + i), color);
         os_node_set_visible(l->icon[i], false);
     }
     os_node_set_visible(l->group, false);
@@ -230,7 +235,7 @@ static void weather_line_show(weather_line_t *l, const os_weather_t *w)
         os_node_set_visible(l->icon[i], i == icon);
     }
     if (l->aod) {
-        const os_font_t font = OS_FONT_HEADLINE;
+        const os_font_t font = OS_FONT_SUBTITLE;
         char temp[24];
         if (stale) {
             snprintf(temp, sizeof(temp), "—");
@@ -243,7 +248,7 @@ static void weather_line_show(weather_line_t *l, const os_weather_t *w)
         const int total = l->iw + WEATHER_ICON_GAP + os_text_width(font, temp);
         os_node_set_pos(l->group, W / 2 - total / 2, WEATHER_Y);
         os_node_set_pos(l->text, l->iw + WEATHER_ICON_GAP, 0);
-        os_node_set_pos(l->text2, total / 2, os_font_height(font));
+        os_node_set_pos(l->text2, total / 2, os_font_height(OS_FONT_SUBTITLE));
     } else {
         char buf[80];
         if (stale) {

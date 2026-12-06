@@ -7,6 +7,7 @@ typedef enum {
     OS_FONT_STATUS,   /* 22 px, weight 600 */
     OS_FONT_BODY,   /* 26 px, weight 400 */
     OS_FONT_HEADLINE,   /* 26 px, weight 600 */
+    OS_FONT_SUBTITLE,   /* 32 px, weight 600 */
     OS_FONT_TITLE,   /* 38 px, weight 700 */
     OS_FONT_LARGE,   /* 64 px, weight 600 */
     OS_FONT_CLOCK,   /* 136 px, weight 600 */
@@ -68,5 +69,14 @@ typedef enum {
     OS_ICON_W_SNOW,   /* 26x26 */
     OS_ICON_W_STORM,   /* 26x26 */
     OS_ICON_W_DRIZZLE,   /* 26x26 */
+    OS_ICON_W_SUN_LARGE,   /* 36x36 */
+    OS_ICON_W_MOON_LARGE,   /* 36x36 */
+    OS_ICON_W_PARTLY_LARGE,   /* 36x36 */
+    OS_ICON_W_CLOUD_LARGE,   /* 36x36 */
+    OS_ICON_W_FOG_LARGE,   /* 36x36 */
+    OS_ICON_W_RAIN_LARGE,   /* 36x36 */
+    OS_ICON_W_SNOW_LARGE,   /* 36x36 */
+    OS_ICON_W_STORM_LARGE,   /* 36x36 */
+    OS_ICON_W_DRIZZLE_LARGE,   /* 36x36 */
     OS_ICON_COUNT
 } os_icon_t;
