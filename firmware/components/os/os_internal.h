@@ -49,6 +49,7 @@ void power_off(void);
 void power_dump(void);
 void power_dump_range(unsigned from, unsigned to);
 float power_drain(int minutes);
+void power_drain_reset(void);
 int power_vbat(void);
 
 /* The pack this board ships with; the console turns the gauge slope into mA with it */

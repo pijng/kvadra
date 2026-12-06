@@ -41,6 +41,12 @@ static int8_t s_bat_pct[BAT_LOG];           /* gauge at that minute */
 static int s_bat_n;                         /* samples stored, up to BAT_LOG */
 static int s_bat_head;                      /* next slot to write */
 
+void power_drain_reset(void)
+{
+    s_bat_n = 0;
+    s_bat_head = 0;
+}
+
 static void bat_log_add(uint32_t minute, int percent)
 {
     s_bat_min[s_bat_head] = minute;

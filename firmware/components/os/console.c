@@ -602,6 +602,11 @@ static void run(char *line)
         printf("ok mem\n");
         return;
     } else if (!strcmp(line, "bat")) {
+        if (arg && !strcmp(arg, "clear")) {
+            power_drain_reset();
+            printf("ok bat clear\n");
+            return;
+        }
         int pct;
         bool charging;
         power_get(&pct, &charging);
