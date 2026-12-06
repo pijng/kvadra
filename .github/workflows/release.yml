@@ -61,15 +61,19 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           {
-            echo "## Kvadra ${GITHUB_REF_NAME#fw-v}"
-            # The tag message comes from the API: a checkout may keep the tag as a lightweight ref
+            # The tag message is the release text (it carries its own title); the heading is only
+            # added when the tag is lightweight or has no message.
             tag_type=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${GITHUB_REF_NAME}" --jq '.object.type' 2>/dev/null || echo none)
+            body=""
             if [ "$tag_type" = "tag" ]; then
               tag_sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${GITHUB_REF_NAME}" --jq '.object.sha')
               body=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tag_sha}" --jq '.message')
-              if [ -n "$body" ]; then
-                printf '%s\n\n' "$body"
-              fi
+            fi
+            if [ -n "$body" ]; then
+              printf '%s\n\n' "$body"
+            else
+              echo "## Kvadra ${GITHUB_REF_NAME#fw-v}"
+              echo
             fi
             echo "### Изменения"
             prev=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
