@@ -165,6 +165,16 @@ ICONS = [
     ("OS_ICON_CLOCK", 64, 64, phosphor("clock", "fill")),
     ("OS_ICON_ALARM_SMALL", 26, 26, phosphor("alarm", "bold")),
     ("OS_ICON_TRASH", 26, 26, phosphor("trash", "bold")),
+    # weather (lock screen line: 26 px; a future widget: 64 px)
+    ("OS_ICON_W_SUN", 26, 26, phosphor("sun", "bold")),
+    ("OS_ICON_W_MOON", 26, 26, phosphor("moon-stars", "bold")),
+    ("OS_ICON_W_PARTLY", 26, 26, phosphor("cloud-sun", "bold")),
+    ("OS_ICON_W_CLOUD", 26, 26, phosphor("cloud", "bold")),
+    ("OS_ICON_W_FOG", 26, 26, phosphor("cloud-fog", "bold")),
+    ("OS_ICON_W_RAIN", 26, 26, phosphor("cloud-rain", "bold")),
+    ("OS_ICON_W_SNOW", 26, 26, phosphor("cloud-snow", "bold")),
+    ("OS_ICON_W_STORM", 26, 26, phosphor("cloud-lightning", "bold")),
+    ("OS_ICON_W_DRIZZLE", 26, 26, phosphor("drop", "bold")),
 ]
 
 

@@ -503,6 +503,7 @@ static void go_home(void)
 static void open_app(const os_app_t *app, trect_t from, int card)
 {
     tr_finish();
+    diag_stage(app->id);
     if (s.fg) {
         if (s.fg->app == app) {
             return;
@@ -1330,6 +1331,7 @@ static void events_update(void)
         } else if (e.id == OS_EVT_TIME_TICK) {
             bar_time();
         }
+        lock_event(&e);
         if (s.home->event) {
             s.home->event(&e);
         }
@@ -1552,6 +1554,7 @@ esp_err_t os_start(const os_config_t *config)
     net_start();
     assist_cfg_init();
     alarm_start();
+    weather_start();
     voice_start();
     s.full = heap_caps_malloc((size_t)W * H * 2, MALLOC_CAP_SPIRAM);
     ESP_RETURN_ON_FALSE(s.full, ESP_ERR_NO_MEM, TAG, "transition picture");

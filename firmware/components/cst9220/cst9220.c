@@ -34,6 +34,7 @@ static struct {
     TaskHandle_t task;
     volatile int64_t irq_t_us;
     portMUX_TYPE mux;
+    void (*volatile report_hook)(void);
     bool have_latest;
     cst9220_sample_t latest;
     cst9220_sample_t ring[CST9220_HISTORY_LEN];
@@ -43,6 +44,11 @@ static struct {
 } s = {
     .mux = portMUX_INITIALIZER_UNLOCKED,
 };
+
+void cst9220_set_report_hook(void (*hook)(void))
+{
+    s.report_hook = hook;
+}
 
 static void IRAM_ATTR int_isr(void *arg)
 {
@@ -81,6 +87,11 @@ static void publish(const cst9220_sample_t *smp, bool counted)
         s.reports++;
     }
     portEXIT_CRITICAL(&s.mux);
+    /* Wake the UI loop (it idles while the screen is asleep); outside the lock */
+    void (*hook)(void) = s.report_hook;
+    if (hook) {
+        hook();
+    }
 }
 
 static int16_t clamp_coord(int v);

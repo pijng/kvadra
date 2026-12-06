@@ -691,6 +691,12 @@ void voice_status(char *out, size_t n)
              s_log ? 1 : 0);
 }
 
+/* For the power line: "off" with the model and the capture released, "listening", "replay" */
+const char *voice_state_name(void)
+{
+    return state_name(s_state);
+}
+
 /* Queue a WAV replay (16 kHz mono 16-bit PCM). `stop_word` runs the stop model with its manifest
  * cutoff instead of the wake model (console: `voice replay <path> stop`). Returns after queueing;
  * the log carries the per-inference probabilities, the detections and the summary line. */

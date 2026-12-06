@@ -91,6 +91,16 @@ void voice_set_enabled(bool on);
  * capture initialised, so resume is instant. Non-blocking (queued). */
 void voice_pause(bool paused);
 
+/* ---- weather (weather.c): the lock screen line follows the events ---- */
+void weather_start(void);
+void lock_event(const os_event_t *e);
+
+/* ---- diagnostics (diag.c) ---- */
+/* The frame loop completed an iteration: feed the 1 Hz UI watchdog (3 s stall while awake). */
+void diag_frame_done(void);
+/* Service console "crash": reset reason, stages, core dump presence; clear erases the image. */
+void diag_report(bool clear);
+
 /* ---- alarms (alarm.c, alarm_ui.c) ---- */
 /* Load the store and start the 1 Hz scheduler (os_start) */
 void alarm_start(void);
@@ -295,6 +305,16 @@ void frame_snapshot(uint16_t *full, uint16_t *half);
 bool frame_capture(uint16_t *out, int timeout_ms);
 /* Hold back the STATS lines (the console streams a screenshot) */
 void frame_quiet(bool quiet);
+/* Power saver (frame.c): wake the idling loop from any task; stats line for `power stats` */
+void frame_wake(void);
+void frame_power_stats(char *buf, size_t len);
+/* lock.c: asleep and the sleep ramp has settled (the frame loop may idle) */
+bool lock_sleep_settled(void);
+/* wifi.c: deep modem sleep while asleep; the PS mode name for `power stats` */
+void wifi_set_low_power(bool on);
+const char *wifi_ps_name(void);
+/* voice.c: 'off' / 'listening' / 'replay' for `power stats` */
+const char *voice_state_name(void);
 float frame_fps(void);
 uint32_t frame_drawn(void);
 /* Once per frame on the UI task: input, events, apps, animations */

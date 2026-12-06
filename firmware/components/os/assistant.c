@@ -1872,6 +1872,7 @@ esp_err_t assistant_start(void)
 
     s_session = true;
     state_set(OS_ASSIST_CONNECTING, NULL);      /* the app reads the state right after this call */
+    diag_stage("call");
     voice_pause(true);                          /* the call gets the only capture reader */
 
     if (!s_task) {

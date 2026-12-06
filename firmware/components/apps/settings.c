@@ -14,6 +14,8 @@
 /* Экран: brightness, auto-lock (with a two-line footer), always-on display */
 #define AUTOLOCK_Y      (ROW(1) + KIT_SECTION_GAP)
 #define AOD_Y           (AUTOLOCK_Y + KIT_ROW_H + KIT_SECTION_GAP + 48)   /* + the footer */
+/* The AOD footer is two lines: the next group starts like the one above (section gap + footer) */
+#define SAVER_Y         (AOD_Y + KIT_ROW_H + KIT_SECTION_GAP + 48)
 
 /* Wi-Fi and Bluetooth screens: the radio services own the lists; the app only draws them */
 #define WIFI_NETS_MAX       12
@@ -67,9 +69,12 @@ static const struct {
 static struct {
     kit_nav_t nav;
     /* list values */
-    os_node_t *wifi_value, *bt_value, *assist_value;
+    os_node_t *wifi_value, *bt_value, *assist_value, *weather_value;
+    /* «Погода» screen (NULL when it is not open) */
+    os_node_t *wx_city_value, *wx_now_value, *wx_footer;
+    int64_t wx_error_until_us;
     /* open subscreens (NULL when closed) */
-    kit_switch_t wifi, bt, mic, aod, assist;
+    kit_switch_t wifi, bt, mic, aod, saver, assist;
     os_node_t *bright, *volume, *autolock_value;
     os_node_t *check[AUTOLOCK_N];
     /* Wi-Fi screen (pointers are NULL while it is not open) */
@@ -140,6 +145,22 @@ static os_icon_t wifi_bar_icon(int rssi)
     return bars >= 3 ? OS_ICON_WIFI_3 : bars == 2 ? OS_ICON_WIFI_2 : OS_ICON_WIFI_1;
 }
 
+/* The city on the «Погода» row of the list (refreshed with the settings) */
+static void weather_list_value(void)
+{
+    if (!s.weather_value) {
+        return;
+    }
+    os_weather_t w;
+    char value[TEXT_MAX];
+    if (os_weather_get(&w) && w.city[0]) {
+        fit_text(value, sizeof(value), w.city, OS_FONT_BODY, 160);
+    } else {
+        value[0] = '\0';
+    }
+    os_node_set_text(s.weather_value, value);
+}
+
 /* Secure flag of a scanned network; known is false when it was not in the last scan */
 static bool wifi_secure(const char *ssid, bool *known)
 {
@@ -176,6 +197,7 @@ static void refresh(void)
     kit_switch_set(&s.mic, os_setting_get(OS_SETTING_MIC, 1), ROW(1));
     kit_switch_set(&s.assist, os_setting_get(OS_SETTING_ASSISTANT, 1), ASSIST_Y);
     kit_switch_set(&s.aod, os_setting_get(OS_SETTING_AOD, 1), AOD_Y);
+    kit_switch_set(&s.saver, os_setting_get(OS_SETTING_AOD_SAVER, 1), SAVER_Y);
     os_slider_set(s.bright, os_setting_get(OS_SETTING_BRIGHTNESS, OS_BRIGHTNESS_DEFAULT));
     os_slider_set(s.volume, os_setting_get(OS_SETTING_VOLUME, OS_VOLUME_DEFAULT));
     if (s.autolock_value) {
@@ -187,6 +209,7 @@ static void refresh(void)
             os_node_set_visible(s.check[i], AUTOLOCK[i].seconds == v);
         }
     }
+    weather_list_value();
 }
 
 /* «Система»: values and the two memory charts, once per second while the screen is open */
@@ -251,6 +274,7 @@ static void switch_tap(os_node_t *node, void *ctx)
     (void)node;
     const char *key = ctx;
     os_setting_set(key, !os_setting_get(key, !strcmp(key, OS_SETTING_MIC) || !strcmp(key, OS_SETTING_AOD) ||
+                                              !strcmp(key, OS_SETTING_AOD_SAVER) ||
                                               !strcmp(key, OS_SETTING_ASSISTANT)));
 }
 
@@ -845,6 +869,7 @@ static void display_closed(void)
 {
     s.bright = s.autolock_value = NULL;
     s.aod = (kit_switch_t){ 0 };
+    s.saver = (kit_switch_t){ 0 };
 }
 
 static void open_display(os_node_t *node, void *ctx)
@@ -863,6 +888,10 @@ static void open_display(os_node_t *node, void *ctx)
     kit_group(page, AOD_Y, 1);
     switch_row(page, AOD_Y, "Всегда вкл. экран", &s.aod, OS_SETTING_AOD);
     kit_footer(page, AOD_Y + KIT_ROW_H, "Заблокированный экран показывает", "время тусклым серым, а не гаснет.");
+    kit_group(page, SAVER_Y, 1);
+    switch_row(page, SAVER_Y, "Экономия в AOD", &s.saver, OS_SETTING_AOD_SAVER);
+    kit_footer(page, SAVER_Y + KIT_ROW_H, "Реже обновляет экран, ниже частота",
+               "процессора. Wi-Fi остаётся подключён.");
     refresh();
 }
 
@@ -946,6 +975,129 @@ static void open_system(os_node_t *node, void *ctx)
     refresh_system();
 }
 
+/* ---- Погода ---- */
+
+/* «+2° Ясно» / «−5° Снег», or «Нет данных» */
+static void weather_condition(char *buf, size_t cap, const os_weather_t *w)
+{
+    if (!w->valid) {
+        snprintf(buf, cap, "Нет данных");
+        return;
+    }
+    const int t = w->temp_c;
+    snprintf(buf, cap, "%s%d° %s", t > 0 ? "+" : t < 0 ? "−" : "", t < 0 ? -t : t, os_weather_text(w->code));
+}
+
+static void weather_age(char *buf, size_t cap, uint32_t age_s)
+{
+    if (age_s == UINT32_MAX) {
+        buf[0] = '\0';
+    } else if (age_s < 60) {
+        snprintf(buf, cap, "обновлено только что");
+    } else if (age_s < 3600) {
+        snprintf(buf, cap, "обновлено %u мин назад", (unsigned)(age_s / 60));
+    } else if (age_s < 86400) {
+        snprintf(buf, cap, "обновлено %u ч назад", (unsigned)(age_s / 3600));
+    } else {
+        snprintf(buf, cap, "обновлено %u дн назад", (unsigned)(age_s / 86400));
+    }
+}
+
+static void weather_refresh_view(void)
+{
+    if (!s.wx_city_value) {
+        return;
+    }
+    os_weather_t w;
+    const bool ok = os_weather_get(&w);
+    char buf[TEXT_MAX];
+    if (ok && w.city[0]) {
+        fit_text(buf, sizeof(buf), w.city, OS_FONT_BODY, 300);
+    } else {
+        snprintf(buf, sizeof(buf), "Не выбран");
+    }
+    os_node_set_text(s.wx_city_value, buf);
+    weather_condition(buf, sizeof(buf), &w);
+    os_node_set_text(s.wx_now_value, buf);
+    if (s.wx_error_until_us && esp_timer_get_time() < s.wx_error_until_us) {
+        os_node_set_text(s.wx_footer, "Город не найден");
+    } else {
+        s.wx_error_until_us = 0;
+        char age[64];
+        weather_age(age, sizeof(age), ok ? w.updated_s : UINT32_MAX);
+        os_node_set_text(s.wx_footer, age);
+    }
+    weather_list_value();
+}
+
+static void weather_closed(void)
+{
+    s.wx_city_value = s.wx_now_value = s.wx_footer = NULL;
+    s.wx_error_until_us = 0;
+}
+
+static void weather_city_done(const char *text, void *ctx)
+{
+    (void)ctx;
+    if (!text || !text[0] || !s.wx_city_value) {
+        return;
+    }
+    const esp_err_t err = os_weather_set_city(text);
+    if (err == ESP_ERR_NOT_FOUND) {
+        s.wx_error_until_us = esp_timer_get_time() + 10 * 1000000;
+    } else if (err == ESP_OK) {
+        s.wx_error_until_us = 0;
+    }
+    weather_refresh_view();
+}
+
+static void weather_city_tap(os_node_t *node, void *ctx)
+{
+    (void)node;
+    (void)ctx;
+    os_weather_t w;
+    char initial[TEXT_MAX] = "";
+    if (os_weather_get(&w) && w.city[0]) {
+        snprintf(initial, sizeof(initial), "%s", w.city);
+    }
+    os_text_input("Город", initial, false, "Готово", weather_city_done, NULL);
+}
+
+static void weather_refresh_tap(os_node_t *node, void *ctx)
+{
+    (void)node;
+    (void)ctx;
+    os_weather_refresh();
+    weather_refresh_view();
+}
+
+static void open_weather(os_node_t *node, void *ctx)
+{
+    (void)node;
+    (void)ctx;
+    os_node_t *page = kit_nav_push(&s.nav, "Погода", weather_closed);
+    if (!page) {
+        return;
+    }
+    kit_group(page, KIT_LIST_Y, 2);
+    s.wx_city_value = kit_value_row(page, KIT_LIST_Y, "Город", "");
+    s.wx_now_value = kit_value_row(page, KIT_LIST_Y + KIT_ROW_H, "Сейчас", "");
+    os_node_t *city_row = os_node_rect(page, KIT_MARGIN, KIT_LIST_Y, OS_SCREEN_W - 2 * KIT_MARGIN, KIT_ROW_H, 0,
+                                       KIT_GROUP);
+    os_node_set_opacity(city_row, 0);
+    os_node_on_tap(city_row, weather_city_tap, NULL);
+    s.wx_footer = os_node_text(page, KIT_MARGIN + KIT_INSET, KIT_LIST_Y + 2 * KIT_ROW_H + OS_SPACE_S,
+                               OS_FONT_CAPTION, OS_ALIGN_LEFT, KIT_SECONDARY, "");
+    const int refresh_y = KIT_LIST_Y + 2 * KIT_ROW_H + KIT_SECTION_GAP;
+    kit_group(page, refresh_y, 1);
+    os_node_t *row = os_node_rect(page, KIT_MARGIN, refresh_y, OS_SCREEN_W - 2 * KIT_MARGIN, KIT_ROW_H, 0, KIT_GROUP);
+    os_node_set_opacity(row, 0);
+    os_node_on_tap(row, weather_refresh_tap, NULL);
+    os_node_text(page, OS_SCREEN_W / 2, KIT_CENTER(OS_FONT_BODY, refresh_y, KIT_ROW_H), OS_FONT_BODY,
+                 OS_ALIGN_CENTER, KIT_ACCENT, "Обновить сейчас");
+    weather_refresh_view();
+}
+
 static void create(os_node_t *root)
 {
     os_node_t *page = kit_nav_root(&s.nav, root, "Настройки");
@@ -955,9 +1107,10 @@ static void create(os_node_t *root)
     s.wifi_value = kit_nav_row(page, y1, OS_ICON_ROW_WIFI, PLAQUE_BLUE, "Wi-Fi", "", open_wifi, NULL);
     s.bt_value = kit_nav_row(page, y1 + KIT_ROW_H, OS_ICON_ROW_BT, PLAQUE_BLUE, "Bluetooth", "", open_bt, NULL);
     const int y2 = y1 + 2 * KIT_ROW_H + OS_SPACE_L;
-    kit_group(page, y2, 1);
+    kit_group(page, y2, 2);
     s.assist_value = kit_nav_row(page, y2, OS_ICON_MIC, PLAQUE_INDIGO, "Ассистент", "", open_assistant, NULL);
-    const int y3 = y2 + KIT_ROW_H + OS_SPACE_L;
+    s.weather_value = kit_nav_row(page, y2 + KIT_ROW_H, OS_ICON_W_SUN, PLAQUE_BLUE, "Погода", "", open_weather, NULL);
+    const int y3 = y2 + 2 * KIT_ROW_H + OS_SPACE_L;
     kit_group(page, y3, 2);
     kit_nav_row(page, y3, OS_ICON_ROW_DISPLAY, PLAQUE_INDIGO, "Экран", "", open_display, NULL);
     kit_nav_row(page, y3 + KIT_ROW_H, OS_ICON_ROW_SOUND, PLAQUE_RED, "Звук", "", open_sound, NULL);
@@ -1040,6 +1193,14 @@ static void bt_tick(void)
     }
 }
 
+/* Once per second while the «Погода» screen is open: the age and the «Город не найден» footer */
+static void weather_tick(void)
+{
+    if (s.wx_city_value) {
+        weather_refresh_view();
+    }
+}
+
 static void event(const os_event_t *e)
 {
     if (e->id == OS_EVT_SETTING_CHANGED) {
@@ -1071,6 +1232,10 @@ static void event(const os_event_t *e)
         wifi_tick();
         bt_tick();
         assistant_tick();
+        weather_tick();
+    } else if (e->id == OS_EVT_WEATHER) {
+        refresh();
+        weather_tick();
     } else if (e->id == OS_EVT_WIFI) {
         refresh();
         if (s.wifi_page) {

@@ -65,6 +65,16 @@ CONFIG_RINGBUF_PLACE_FUNCTIONS_INTO_FLASH=y
 CONFIG_ESP_PHY_IRAM_OPT=n
 CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
 
+# Core dump to flash: written only on a crash (nothing at idle); 64 KB "coredump" partition in
+# partitions.csv. ELF + CRC32, decoded on the host over esptool.
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF=y
+CONFIG_ESP_COREDUMP_CHECKSUM_CRC32=y
+
+# Power management: DFS only (80/160/240 MHz), never light sleep — I2S/DMA/panel timing untouched
+CONFIG_PM_ENABLE=y
+CONFIG_FREERTOS_USE_TICKLESS_IDLE=n
+
 # TLS: mbedTLS heap in PSRAM (S3 AES/SHA DMA works with PSRAM), buffers only while needed
 # (docs/research/net-library.md): ~2-4 KB internal per HTTPS connection instead of ~40 KB
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y

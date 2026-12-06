@@ -23,6 +23,7 @@ void os_publish(const os_event_t *event)
     if (!s_queue || xQueueSend(s_queue, event, 0) != pdTRUE) {
         ESP_LOGW(TAG, "event %u dropped (queue full)", event->id);
     }
+    frame_wake();       /* the UI loop idles while the screen is asleep: an event is a reason to run */
 }
 
 bool bus_receive(os_event_t *out)

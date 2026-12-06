@@ -70,6 +70,8 @@ static void run(char *line)
             /* Straight through the USB driver (blocking): stdout's VFS path drops bytes when the
              * host lags. The answer goes to USB only. */
             frame_quiet(true);
+            /* No other task may write into the stream mid-line: mute the log while streaming */
+            esp_log_level_set("*", ESP_LOG_NONE);
             fflush(stdout);
             char line[540];
             int n = snprintf(line, sizeof(line), "\nshot %d %d\n", OS_SCREEN_W, OS_SCREEN_H);
@@ -87,6 +89,7 @@ static void run(char *line)
             }
             free(px);
             usb_serial_jtag_write_bytes("ok shot\n", 8, portMAX_DELAY);
+            esp_log_level_set("*", ESP_LOG_INFO);   /* the project logs at INFO */
             frame_quiet(false);
             return;
         }
@@ -498,6 +501,46 @@ static void run(char *line)
         }
         printf("ok alarm\n");
         return;
+    } else if (!strcmp(line, "power") && arg && !strcmp(arg, "stats")) {
+        char buf[256];
+        frame_power_stats(buf, sizeof(buf));
+        printf("%s\n", buf);
+        printf("ok power stats\n");
+        return;
+    } else if (!strcmp(line, "weather")) {
+        /* weather | weather refresh | weather city <имя> */
+        if (!arg) {
+            os_weather_t w;
+            if (!os_weather_get(&w)) {
+                printf("no data\n");
+            } else {
+                printf("%s %+d° %s, %d..%d°, updated %us ago\n", w.city, w.temp_c, os_weather_text(w.code), w.tmin_c,
+                       w.tmax_c, (unsigned)w.updated_s);
+            }
+        } else if (!strcmp(arg, "refresh")) {
+            os_weather_refresh();
+        } else if (!strncmp(arg, "city ", 5)) {
+            const esp_err_t err = os_weather_set_city(arg + 5);
+            if (err != ESP_OK) {
+                printf("err weather city %s\n", esp_err_to_name(err));
+                return;
+            }
+        } else {
+            printf("err usage: weather [refresh|city <имя>]\n");
+            return;
+        }
+        printf("ok weather\n");
+        return;
+    } else if (!strcmp(line, "crash")) {
+        /* crash [clear]: reset reason, RTC breadcrumbs, core dump image in flash */
+        const bool clear = arg && !strcmp(arg, "clear");
+        if (arg && !clear) {
+            printf("err usage: crash [clear]\n");
+            return;
+        }
+        diag_report(clear);
+        printf("ok crash\n");
+        return;
     } else if (!strcmp(line, "mem")) {
         static const struct { const char *name; uint32_t caps; } kinds[] = {
             { "internal", MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT }, { "dma", MALLOC_CAP_DMA },
@@ -552,7 +595,7 @@ static void run(char *line)
         printf("ok pace %d rowns %d\n", mode, row_ns);
         return;
     }
-    printf("err usage: time <unix> | tz <minutes> | pace <0|1|2> | rowns <ns> | madctl <hex> | pmu | mem | shot"
+    printf("err usage: time <unix> | tz <minutes> | pace <0|1|2> | rowns <ns> | madctl <hex> | pmu | power stats | mem | crash [clear] | shot"
            " | alarm ... | set <key> <value> | tap | swipe | wifi ... | bt [scan|list]\n");
 }
 

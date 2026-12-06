@@ -59,5 +59,14 @@ typedef enum {
     OS_ICON_CLOCK,   /* 64x64 */
     OS_ICON_ALARM_SMALL,   /* 26x26 */
     OS_ICON_TRASH,   /* 26x26 */
+    OS_ICON_W_SUN,   /* 26x26 */
+    OS_ICON_W_MOON,   /* 26x26 */
+    OS_ICON_W_PARTLY,   /* 26x26 */
+    OS_ICON_W_CLOUD,   /* 26x26 */
+    OS_ICON_W_FOG,   /* 26x26 */
+    OS_ICON_W_RAIN,   /* 26x26 */
+    OS_ICON_W_SNOW,   /* 26x26 */
+    OS_ICON_W_STORM,   /* 26x26 */
+    OS_ICON_W_DRIZZLE,   /* 26x26 */
     OS_ICON_COUNT
 } os_icon_t;

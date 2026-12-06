@@ -44,6 +44,11 @@ static const char *TAG = "os.lock";
 /* Lock screen layout */
 #define DATE_Y              72
 #define CLOCK_Y             92
+/* The weather line sits under the clock; it is static text, so the AOD power rules are kept
+ * (only OS_EVT_WEATHER / OS_EVT_TIME_TICK change it) */
+#define WEATHER_Y           262
+#define WEATHER_ICON_GAP    6
+#define WEATHER_STALE_S     (2 * 60 * 60)   /* older data shows «—» instead of the temperature */
 
 /* Power menu layout: capsules with a knob that slides to the right end */
 #define PILL_X              40
@@ -63,16 +68,27 @@ static const char *TAG = "os.lock";
 typedef enum { DISP_ON, DISP_AOD, DISP_OFF } disp_t;
 typedef enum { ACT_NONE, ACT_POWER_OFF, ACT_RESTART } action_t;
 
+/* One weather line: an icon of the condition and «+2° Ясно» / «−5° Снег»; hidden without data */
+#define WEATHER_ICONS       9           /* OS_ICON_W_SUN .. OS_ICON_W_DRIZZLE, in that order */
+_Static_assert(OS_ICON_W_DRIZZLE - OS_ICON_W_SUN == WEATHER_ICONS - 1, "weather icons are contiguous");
+
+typedef struct {
+    os_node_t *group, *text, *icon[WEATHER_ICONS];
+    int iw, ih;                 /* icon size: all OS_ICON_W_* are 26x26 */
+} weather_line_t;
+
 static const int8_t SHIFT[][2] = { { 0, 0 }, { 4, -3 }, { -3, 4 }, { 5, 5 }, { -4, -4 }, { 2, -5 }, { -5, 2 }, { 3, 3 } };
 
 static struct {
     /* lock screen */
     os_node_t *layer, *date, *clock;
+    weather_line_t wx;
     bool locked;
     spring_t slide;             /* layer y: 0 covering .. -H gone */
     bool dragging;
     /* sleep: black cover over everything, AOD clock on it */
     os_node_t *cover, *aod, *aod_date, *aod_clock;
+    weather_line_t aod_wx;
     spring_t level;             /* panel brightness factor 0..1 (of the user's or the AOD level) */
     int brightness;             /* last value sent to the panel, -1: unknown */
     disp_t disp;                /* AOD or off, chosen when going to sleep */
@@ -133,6 +149,93 @@ static void clock_nodes(os_node_t *parent, os_color_t date_color, os_color_t clo
     *clock = os_node_text(parent, W / 2, CLOCK_Y, OS_FONT_CLOCK, OS_ALIGN_CENTER, clock_color, "");
 }
 
+/* WMO weather code -> OS_ICON_W_* index; a clear night uses the moon */
+static int weather_icon_index(uint8_t code)
+{
+    if (code <= 1) {
+        const time_t now = time(NULL);
+        struct tm tm;
+        localtime_r(&now, &tm);
+        return tm.tm_hour < 7 || tm.tm_hour >= 20 ? 1 : 0;
+    }
+    if (code == 2) {
+        return 2;
+    }
+    if (code == 3) {
+        return 3;
+    }
+    if (code == 45 || code == 48) {
+        return 4;
+    }
+    if (code >= 51 && code <= 57) {
+        return 8;
+    }
+    if (code >= 61 && code <= 67) {
+        return 5;
+    }
+    if ((code >= 71 && code <= 77) || code == 85 || code == 86) {
+        return 6;
+    }
+    if (code >= 80 && code <= 82) {
+        return 5;
+    }
+    if (code >= 95) {
+        return 7;
+    }
+    return 3;
+}
+
+static void weather_line_create(os_node_t *parent, weather_line_t *l)
+{
+    l->group = os_node_group(parent, W / 2, WEATHER_Y);
+    l->text = os_node_text(l->group, 0, 0, OS_FONT_BODY, OS_ALIGN_LEFT, OS_COLOR_SECONDARY, "");
+    os_icon_size(OS_ICON_W_SUN, &l->iw, &l->ih);
+    const int top = (os_font_height(OS_FONT_BODY) - l->ih) / 2;
+    for (int i = 0; i < WEATHER_ICONS; i++) {
+        l->icon[i] = os_node_icon(l->group, 0, top, (os_icon_t)(OS_ICON_W_SUN + i), OS_COLOR_SECONDARY);
+        os_node_set_visible(l->icon[i], false);
+    }
+    os_node_set_visible(l->group, false);
+}
+
+/* «+2° Ясно», «−5° Снег»; older than 2 h the temperature is replaced by «—» */
+static void weather_line_show(weather_line_t *l, const os_weather_t *w)
+{
+    if (!l->group) {
+        return;     /* not built yet (the AOD line appears with lock_create_top) */
+    }
+    if (!w || !w->valid) {
+        os_node_set_visible(l->group, false);
+        return;
+    }
+    char buf[80];
+    if (w->updated_s >= WEATHER_STALE_S) {
+        snprintf(buf, sizeof(buf), "— %s", os_weather_text(w->code));
+    } else {
+        const int t = w->temp_c;
+        snprintf(buf, sizeof(buf), "%s%d° %s", t > 0 ? "+" : t < 0 ? "−" : "", t < 0 ? -t : t,
+                 os_weather_text(w->code));
+    }
+    const int icon = weather_icon_index(w->code);
+    for (int i = 0; i < WEATHER_ICONS; i++) {
+        os_node_set_visible(l->icon[i], i == icon);
+    }
+    os_node_set_text(l->text, buf);
+    const int total = l->iw + WEATHER_ICON_GAP + os_text_width(OS_FONT_BODY, buf);
+    os_node_set_pos(l->group, (W - total) / 2, WEATHER_Y);
+    os_node_set_pos(l->text, l->iw + WEATHER_ICON_GAP, 0);
+    os_node_set_visible(l->group, true);
+}
+
+/* Both lines follow the store: OS_EVT_WEATHER (a new reading) and OS_EVT_TIME_TICK (staleness) */
+static void weather_update(void)
+{
+    os_weather_t w;
+    const bool ok = os_weather_get(&w);
+    weather_line_show(&L.wx, ok ? &w : NULL);
+    weather_line_show(&L.aod_wx, ok ? &w : NULL);
+}
+
 /* ---- creation ---- */
 
 void lock_create_screen(os_node_t *parent)
@@ -140,6 +243,7 @@ void lock_create_screen(os_node_t *parent)
     L.layer = os_node_group(parent, 0, 0);
     scene_image(L.layer, 0, 0, W, H, WALLPAPER_W, WALLPAPER_H, wallpaper_dimmed());
     clock_nodes(L.layer, OS_COLOR_TEXT, OS_COLOR_TEXT, &L.date, &L.clock);
+    weather_line_create(L.layer, &L.wx);
     os_node_rect(L.layer, HOME_BAR_X(HOME_BAR_W), HOME_BAR_Y, HOME_BAR_W, HOME_BAR_H, HOME_BAR_R, OS_COLOR_TEXT);
     os_node_set_visible(L.layer, false);
     L.slide = (spring_t){ .x = -H, .target = -H };
@@ -296,6 +400,8 @@ void lock_create_top(os_node_t *parent)
         sky_create(L.aod);
     }
     clock_nodes(L.aod, AOD_COLOR, AOD_COLOR, &L.aod_date, &L.aod_clock);
+    weather_line_create(L.aod, &L.aod_wx);
+    weather_update();       /* both lines exist now: show what the store already has */
     os_node_set_visible(L.aod, false);
     /* The ringing screen, over the sleep cover and the AOD clock */
     alarm_ui_create(parent);
@@ -315,6 +421,7 @@ static void set_brightness(int b)
     if (b != L.brightness) {
         L.brightness = b;
         co5300_set_brightness((uint8_t)b);
+        frame_wake();       /* a ramp step is an input to the frame: the loop must not idle over it */
     }
 }
 
@@ -476,6 +583,15 @@ void lock_activity(void)
 bool lock_sleeping(void)
 {
     return L.sleeping;
+}
+
+/* Asleep and nothing of the sleep picture is still moving: the frame loop may idle (the power
+ * saver). The brightness ramp ends at L.level == target, which is also the last set_brightness;
+ * no menu, no ring and no drag can be running while asleep. */
+bool lock_sleep_settled(void)
+{
+    return L.sleeping && L.asleep && !L.menu_open && !L.alarm && L.action == ACT_NONE && !L.dragging &&
+           L.level.x == L.level.target && L.slide.x == L.slide.target;
 }
 
 bool lock_menu_open(void)
@@ -650,6 +766,14 @@ void lock_frame(float dt)
     os_node_set_pos(L.layer, 0, (int)lroundf(L.slide.x));
 
     place_menu(dt);
+}
+
+/* The shell forwards every bus event here: weather readings and the 1 Hz tick refresh the line */
+void lock_event(const os_event_t *e)
+{
+    if (e->id == OS_EVT_WEATHER || e->id == OS_EVT_TIME_TICK) {
+        weather_update();
+    }
 }
 
 void lock_stats(char *buf, size_t len)

@@ -43,6 +43,13 @@ size_t cst9220_get_history(cst9220_sample_t *out, size_t max);
 /* Feed a synthetic sample (service console: remote taps and swipes), stamped now */
 void cst9220_inject(int x, int y, bool down);
 
+/*
+ * Called from the reader task on every report (a touch and a lift), outside the driver's lock:
+ * wakes the UI loop, which idles while the screen is asleep. NULL unregisters; the hook must be
+ * cheap and safe to call from a task of any priority.
+ */
+void cst9220_set_report_hook(void (*hook)(void));
+
 /* Number of valid reports read since init. */
 uint32_t cst9220_report_count(void);
 

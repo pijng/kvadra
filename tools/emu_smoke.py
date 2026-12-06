@@ -403,14 +403,23 @@ def main():
 
         # Apps: the Settings icon (128,132). Settings is a list of sections whose rows start at
         # KIT_LIST_Y 160 and are KIT_ROW_H 68 high, groups 24 px apart: Wi-Fi 194, Bluetooth 262,
-        # Ассистент 354, Экран 446, Звук 514, Система 606, Об устройстве 674. The content is
-        # 612 px; with END_PAD 16 and the 28 px safe-area gap over the 384 px viewport the list
-        # scrolls up to 272 px, so Звук and the groups below it are tapped after scrolling.
+        # Ассистент 354, Погода 422, Экран 514, Звук 582, Система 674, Об устройстве 742. The
+        # content is 680 px (last row bottom 776 - content origin 96); with END_PAD 16 and the
+        # 28 px safe-area gap over the 384 px viewport it scrolls up to 680 + 16 + 28 - 384 =
+        # 340 px, so at the end Экран shows at 514 - 340 = 174, Звук at 582 - 340 = 242 and
+        # Система at 674 - 340 = 334.
         expect("tap 128 132", {"app": "settings", "running": 1}, "the icon opens Settings")
         ctl.call("shot " + os.path.join(args.out, "settings_main.ppm"))
-        # Экран spans 412..480; its centre 446 is inside the 40 px home-gesture zone at the
-        # bottom edge (y >= 440), so tap its upper part at 428
-        ui_after("tap 240 428")                                          # Экран
+        # «Погода» (row centre 422) opens its screen; no network in the emulator, so it shows
+        # «Нет данных» — the step only asserts that the screen opens
+        expect("tap 240 422", {"app": "settings"}, "the Погода row opens the weather screen")
+        path = os.path.join(args.out, "settings_weather.ppm")
+        ctl.call(f"shot {path}")
+        expect("tap 60 72", {"app": "settings"}, "the back link returns to the section list")
+        # Экран spans 480..548, so it is past the 384 px viewport while the list is at offset 0:
+        # scroll it to the 340 px end, where the row shows at 174
+        ui_after("swipe 240 420 240 120 400")                           # scroll the list to its end
+        ui_after("tap 240 174")                                          # Экран
         # Brightness slider (row centre y 226): at 255 the knob is at x 381; 288 px of travel for
         # 245 steps, so 29 px to the left is ~230
         got = ui_after("swipe 381 226 352 226 300")
@@ -428,8 +437,8 @@ def main():
                "a tap on a pushed screen does not move the slider of the screen under it")
         ui_after("tap 60 72")
         expect("tap 60 72", {"app": "settings"}, "the back link returns to the list")
-        # Звук (row centre 514) is past the 384 px viewport: scroll the list to its 272 px end,
-        # where the row shows at 514 - 272 = 242
+        # Звук (row centre 582) is past the 384 px viewport: the list is scrolled to its 340 px
+        # end, where the row shows at 582 - 340 = 242
         ui_after("swipe 240 420 240 120 400")                           # scroll the list to its end
         ui_after("tap 240 242")                                          # Звук
         expect("tap 240 294", {"app": "settings", "mic": 0}, "the Microphone row turns the microphone off")
@@ -445,9 +454,10 @@ def main():
         expect_pixel(path, 390, 294, (48, 209, 88), "Settings follows the change made in Control Center")
         expect("swipe 4 240 300 240 300", {"app": "settings", "running": 1}, "swipe from the left edge goes back a screen")
         expect("swipe 4 240 300 240 300", {"app": "launcher", "running": 1}, "on the first screen it goes home")
-        # The System screen is now the last section row of Settings. Its row sits at y 572 in
-        # the list; the list scrolls to a 272 px offset (END_PAD + the 28 px safe-area gap), so
-        # the row is tapped at y 606 - 272 = 334. The memory charts fill once per second under it.
+        # The System screen is now the last section row of Settings. Its row sits at y 640
+        # (centre 674) in the list; the list scrolls to a 340 px offset (END_PAD + the 28 px
+        # safe-area gap), so the row is tapped at y 674 - 340 = 334. The memory charts fill once
+        # per second under it.
         expect("tap 128 132", {"app": "settings", "running": 1}, "Settings comes back without a restart")
         ui_after("swipe 240 420 240 120 400")                           # scroll the list to its end
         expect("tap 240 334", {"app": "settings"}, "the Система row opens the system screen")

@@ -7,6 +7,7 @@
 #include "board.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "os_internal.h"
@@ -44,6 +45,7 @@ static void poll_keys(void)
     if (reg_read(REG_INTSTS2, &st) && (st & (PKEY_LONG | PKEY_SHORT))) {
         reg_write(REG_INTSTS2, st & (PKEY_LONG | PKEY_SHORT));
         __atomic_or_fetch(&s_keys, st & (PKEY_LONG | PKEY_SHORT), __ATOMIC_RELAXED);
+        frame_wake();       /* the UI loop idles while the screen is asleep */
     }
 }
 
@@ -65,7 +67,13 @@ static void power_task(void *arg)
             if (reg_read(REG_STATUS2, &st)) {
                 const int percent = pct > 100 ? 100 : pct;
                 const bool charging = ((st >> 5) & 3) == 1;
-                if (percent != s_percent || charging != s_charging) {
+                /* The gauge jitters by a percent; while asleep every event wakes the UI loop, so
+                 * publish at most once a minute unless the charger state changed */
+                static int64_t last_pub_us;
+                const int64_t now_us = esp_timer_get_time();
+                if ((percent != s_percent || charging != s_charging) &&
+                    (charging != s_charging || now_us - last_pub_us > 60000000)) {
+                    last_pub_us = now_us;
                     s_percent = percent;
                     s_charging = charging;
                     const os_event_t e = { .id = OS_EVT_BATTERY, .value = percent | (charging ? OS_BATTERY_CHARGING : 0) };

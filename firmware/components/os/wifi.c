@@ -55,6 +55,7 @@ typedef enum {
     CMD_CONNECT,
     CMD_SCAN,
     CMD_FORGET,
+    CMD_LOWPOWER,           /* deep modem sleep while asleep (the power saver) */
 } wifi_cmd_type_t;
 
 typedef struct {
@@ -83,6 +84,7 @@ static int s_failures;                  /* disconnects since the current connect
 static bool s_reconnect;                /* retry esp_wifi_connect for the current attempt */
 static bool s_connect_pending;          /* apply the config and connect again (state was busy) */
 static bool s_connecting;               /* an attempt is in flight (also while DISCONNECTED) */
+static bool s_low_power;                /* WIFI_PS_MAX_MODEM between DTIMs (asleep, the power saver) */
 static int64_t s_retry_at_us;           /* next auto-reconnect (later disconnects) */
 
 /* Saved networks, most recent first */
@@ -591,6 +593,9 @@ static void cmd_enable(bool on)
             return;
         }
         s_started = true;
+        if (s_low_power) {
+            (void)esp_wifi_set_ps(WIFI_PS_MAX_MODEM);   /* asleep while the radio was off */
+        }
     }
     bool busy;
     wifi_lock();
@@ -617,6 +622,23 @@ static void cmd_enable(bool on)
     } else if (publish) {
         publish_state(OS_WIFI_DISCONNECTED);
     }
+}
+
+/* Deep modem sleep: the station stays associated and wakes per DTIM, so requests still work with
+ * a longer round trip. Applied at once when the radio runs, and again after esp_wifi_start(). */
+static void cmd_low_power(bool on)
+{
+    s_low_power = on;
+    if (!s_started) {
+        return;             /* applied when the radio starts */
+    }
+    const wifi_ps_type_t ps = on ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM;
+    const esp_err_t err = esp_wifi_set_ps(ps);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "power save %s: %s", on ? "max modem" : "min modem", esp_err_to_name(err));
+        return;
+    }
+    ESP_LOGI(TAG, "power save %s modem (the station stays connected)", on ? "max" : "min");
 }
 
 static void cmd_scan(void)
@@ -885,6 +907,9 @@ static void wifi_task(void *arg)
             case CMD_FORGET:
                 cmd_forget(cmd.ssid);
                 break;
+            case CMD_LOWPOWER:
+                cmd_low_power(cmd.on);
+                break;
             }
         }
         wifi_tick();
@@ -982,6 +1007,29 @@ void wifi_set_enabled(bool on)
     if (xQueueSend(s_queue, &cmd, 0) != pdTRUE) {
         ESP_LOGW(TAG, "command queue full");
     }
+}
+
+/* The power saver: deep modem sleep while asleep, min modem sleep (the IDF default) awake. The
+ * station stays associated; the latency of a request grows with the DTIM interval. */
+void wifi_set_low_power(bool on)
+{
+    if (!s_available || !s_queue) {
+        return;
+    }
+    const wifi_cmd_t cmd = { .type = CMD_LOWPOWER, .on = on };
+    if (xQueueSend(s_queue, &cmd, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "command queue full");
+    }
+}
+
+/* "power stats": the PS mode in effect, "off" when the radio is not running */
+const char *wifi_ps_name(void)
+{
+    wifi_ps_type_t ps;
+    if (!s_available || !s_started || esp_wifi_get_ps(&ps) != ESP_OK) {
+        return "off";
+    }
+    return ps == WIFI_PS_MAX_MODEM ? "max" : ps == WIFI_PS_NONE ? "none" : "min";
 }
 
 void os_wifi_scan(void)

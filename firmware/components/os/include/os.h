@@ -84,6 +84,7 @@ typedef enum {
     OS_EVT_WAKE_WORD,           /* wake word heard: value = averaged probability 0..255, key = the
                                    configured model's key ("andromeda"). The system opens the
                                    assistant app ("andromeda") */
+    OS_EVT_WEATHER,             /* weather updated: value = temperature °C, key = "ok"|"error" */
     OS_EVT_ALARM,               /* alarm state: value = alarm id, key = "fired"|"snoozed"|"stopped" */
     OS_EVT_ASSISTANT,           /* the voice session changed state: value = os_assist_state_t,
                                    key = error code while ERROR ("auth"|"quota"|"network"|"internal") */
@@ -116,6 +117,8 @@ void os_publish(const os_event_t *event);
 #define OS_SETTING_TZ           "tz"        /* minutes east of UTC, default OS_TZ_DEFAULT (Moscow) */
 #define OS_TZ_DEFAULT           180
 #define OS_SETTING_AOD          "aod"       /* 0/1: always-on display (clock on the locked screen), default 1 */
+#define OS_SETTING_AOD_SAVER    "aod_saver" /* 0/1: power saver while asleep (AOD/off): idle the UI loop,
+                                               * lower the CPU clock, deep Wi-Fi modem sleep; default 1 */
 
 int32_t os_setting_get(const char *key, int32_t def);
 /* Stores the value; publishes OS_EVT_SETTING_CHANGED when it changed */
@@ -351,6 +354,34 @@ os_node_t *os_node_wheel(os_node_t *parent, int x, int y, int w, int h, int min,
 /* Set the value without calling cb; animated springs to it (ignored while the finger holds it) */
 void os_wheel_set(os_node_t *wheel, int value, bool animated);
 int os_wheel_value(os_node_t *wheel);
+
+/* ---- diagnostics: breadcrumbs that survive a reset (os/diag.c) ---- */
+
+/* First call of a boot: records the reset reason, keeps the previous boot's stages and logs
+ * "last reset: …; last stages: …" at INFO */
+void diag_start(void);
+/* A breadcrumb in RTC_NOINT memory: stage name (<=15 bytes) + uptime ms; survives a panic or a
+ * software reset, not a power cycle. Call from tasks only. */
+void diag_stage(const char *name);
+
+/* ---- weather (os/weather.c): open-meteo, no key, needs Wi-Fi ---- */
+
+typedef struct {
+    bool valid;                 /* data present (may be stale: see updated_s) */
+    int16_t temp_c;
+    int16_t tmax_c, tmin_c;     /* today */
+    uint8_t code;               /* WMO weather code, as open-meteo returns it */
+    uint32_t updated_s;         /* seconds since the last successful update */
+    char city[32];              /* what the user typed */
+} os_weather_t;
+
+bool os_weather_get(os_weather_t *out);
+/* Ask for an update now (ignored without Wi-Fi) */
+void os_weather_refresh(void);
+/* Geocode and store the city, then refresh; ESP_ERR_NOT_FOUND when nothing matched */
+esp_err_t os_weather_set_city(const char *name);
+/* Russian one-line description of a WMO code ("Ясно", "Дождь", …) */
+const char *os_weather_text(uint8_t code);
 
 /* ---- alarms (os/alarm.c; the ringing screen is os/alarm_ui.c) ---- */
 

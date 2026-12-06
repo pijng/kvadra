@@ -9,13 +9,20 @@
 #include "esp_pthread.h"
 #include <stdio.h>
 #include <string.h>
+#include <sys/time.h>
+#include <time.h>
 
 #include "co5300.h"
 #include "cst9220.h"
 #include "esp_check.h"
+#include "esp_private/esp_clk.h"    /* esp_clk_cpu_freq: the live DFS frequency */
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "sdkconfig.h"
+#if CONFIG_PM_ENABLE
+#include "esp_pm.h"
+#endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -246,6 +253,139 @@ void frame_quiet(bool quiet)
 static uint16_t *volatile s_capture;
 static SemaphoreHandle_t s_capture_done;
 
+/* ---- power saver while asleep (OS_SETTING_AOD_SAVER) ----
+ *
+ * Asleep (AOD or a dark panel) with the saver on, nothing on the screen moves: the loop waits
+ * on a task notification instead of spinning at 60 Hz, the CPU is capped at AOD_MAX_MHZ and the
+ * Wi-Fi modem sleeps between DTIMs. The AOD clock shows HH:MM only, so the tick goes out once a
+ * minute and the wait is aligned to the next minute boundary. Every wake source calls
+ * frame_wake() at once: a touch report (cst9220), any os_publish (bus: alarm, assistant,
+ * settings, a BLE scan, time), the PWR key (power.c), a screenshot request and the lock screen's
+ * own ramps. Awake or animating nothing changes: 60 Hz, 240 MHz, WIFI_PS_MIN_MODEM.
+ */
+
+/* The wake word model needs ~3x its 6 ms at 240 MHz, i.e. ~18 ms of each 30 ms inference window
+ * (plus the 10 ms audio blocks around it): 80 MHz fits. Measure `voice_status` inference rate
+ * (33/s) and the audio read warnings on the board; if it drops, this becomes 160. */
+#define AOD_MAX_MHZ     80
+
+static TaskHandle_t s_ui_task;              /* the frame loop, woken by frame_wake */
+static volatile bool s_saver;               /* the saver is in effect (asleep) */
+static int s_pm_max_mhz;                    /* the esp_pm maximum now in force; 0: not configured */
+#if CONFIG_PM_ENABLE
+static esp_pm_lock_handle_t s_cpu_lock;     /* ESP_PM_CPU_FREQ_MAX: held unless the loop idles asleep */
+#endif
+static bool s_cpu_full;                     /* the lock is held and the maximum is the default */
+static float s_wakeups_per_s;               /* idle waits per second in the last STATS window */
+static int64_t s_saver_log_us;              /* next 5-minute "asleep" INFO line */
+
+void frame_wake(void)
+{
+    const TaskHandle_t ui = s_ui_task;
+    if (ui && xTaskGetCurrentTaskHandle() != ui) {
+        xTaskNotifyGive(ui);
+    }
+}
+
+/* The CPU frequency range: min 80 MHz, max 240 awake / AOD_MAX_MHZ asleep, no light sleep
+ * (I2S/DMA/panel timing untouched) */
+static void pm_set_max(int mhz)
+{
+    if (mhz == s_pm_max_mhz) {
+        return;
+    }
+    s_pm_max_mhz = mhz;
+#if CONFIG_PM_ENABLE
+    const esp_pm_config_t cfg = { .max_freq_mhz = mhz, .min_freq_mhz = 80, .light_sleep_enable = false };
+    const esp_err_t err = esp_pm_configure(&cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_pm max %d MHz: %s", mhz, esp_err_to_name(err));
+    }
+#else
+    ESP_LOGW(TAG, "CONFIG_PM_ENABLE is off: the CPU stays at %d MHz", mhz);
+#endif
+}
+
+/* Full speed unless the loop is about to idle asleep: an ESP_PM_CPU_FREQ_MAX lock guarantees
+ * 240 MHz for every frame (DFS would otherwise drop the CPU while the loop waited for the panel
+ * scan, and the first frame after the gap rendered slow), while the AOD ceiling of AOD_MAX_MHZ
+ * applies only once the lock is dropped. Called on the UI task only: release before the idle
+ * wait, acquire right after it, so no frame is ever rendered at the reduced clock. */
+static void cpu_full(bool full)
+{
+    if (full == s_cpu_full) {
+        return;
+    }
+    s_cpu_full = full;
+    if (full) {
+        pm_set_max(CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
+#if CONFIG_PM_ENABLE
+        if (s_cpu_lock) {
+            const esp_err_t err = esp_pm_lock_acquire(s_cpu_lock);
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "CPU frequency lock: %s", esp_err_to_name(err));
+            }
+        }
+#endif
+    } else {
+        pm_set_max(AOD_MAX_MHZ);    /* the ceiling first, then the lock: the CPU may drop */
+#if CONFIG_PM_ENABLE
+        if (s_cpu_lock) {
+            esp_pm_lock_release(s_cpu_lock);
+        }
+#endif
+    }
+}
+
+/* The saver state follows the sleep state; the tick, the console and the 5-minute line read it */
+static void saver_apply(bool on)
+{
+    if (on == s_saver) {
+        return;
+    }
+    s_saver = on;
+    if (on) {
+        wifi_set_low_power(true);
+        s_saver_log_us = esp_timer_get_time() + 300000000;
+        ESP_LOGI(TAG, "power saver: up to %d MHz, Wi-Fi max modem sleep, the UI loop idles", AOD_MAX_MHZ);
+    } else {
+        wifi_set_low_power(false);
+        ESP_LOGI(TAG, "power saver off: up to %d MHz, Wi-Fi min modem sleep", CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
+    }
+}
+
+/* Local minute (tm_yday * 1440 + hh * 60 + mm): the AOD clock text changes once a minute */
+static int clock_minute(void)
+{
+    const time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    return tm.tm_yday * 1440 + tm.tm_hour * 60 + tm.tm_min;
+}
+
+/* Milliseconds to just after the next local minute boundary (20..60020) */
+static int ms_to_next_minute(void)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    const int ms = 60020 - (int)(tv.tv_sec % 60) * 1000 - (int)(tv.tv_usec / 1000);
+    return ms < 20 ? 20 : ms;
+}
+
+/* "power stats" (service console) and the 5-minute log while asleep */
+void frame_power_stats(char *buf, size_t len)
+{
+    snprintf(buf, len,
+             "wakeups/s=%.2f cpu_mhz=%d max_mhz=%d wifi_ps=%s saver=%d asleep=%d capture=%d voice=%s"
+             " mic=%d assistant=%d free_internal=%u free_psram=%u",
+             (double)s_wakeups_per_s, esp_clk_cpu_freq() / 1000000, s_pm_max_mhz, wifi_ps_name(),
+             os_setting_get(OS_SETTING_AOD_SAVER, 1) ? 1 : 0, lock_sleeping() ? 1 : 0,
+             audio_running() ? 1 : 0, voice_state_name(), os_setting_get(OS_SETTING_MIC, 1) ? 1 : 0,
+             os_setting_get(OS_SETTING_ASSISTANT, 1) ? 1 : 0,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+}
+
 bool frame_capture(uint16_t *out, int timeout_ms)
 {
     if (!s_capture_done) {
@@ -253,6 +393,7 @@ bool frame_capture(uint16_t *out, int timeout_ms)
     }
     xSemaphoreTake(s_capture_done, 0);
     s_capture = out;
+    frame_wake();       /* the loop may be idling asleep */
     if (xSemaphoreTake(s_capture_done, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
         s_capture = NULL;
         return false;
@@ -260,15 +401,21 @@ bool frame_capture(uint16_t *out, int timeout_ms)
     return true;
 }
 
+
 static void ui_task(void *arg)
 {
     (void)arg;
+    s_ui_task = xTaskGetCurrentTaskHandle();
+    diag_stage("ui");
+    diag_frame_done();      /* prime the watchdog: the first iteration has 3 s to finish */
     const int band = co5300_band_rows();
     int64_t win_start = esp_timer_get_time(), prev_t0 = win_start, next_tick = win_start + 1000000;
     uint32_t win_ticks = 0, win_drawn = 0, win_missed = 0, win_late = 0;
     int64_t win_rows = 0, win_busy_us = 0, win_max_us = 0, win_acquire_us = 0, win_render_us = 0,
             win_submit_us = 0, win_drain_us = 0;
+    uint32_t win_wakes = 0;     /* idle waits in this second (the power saver) */
     uint16_t scanline = 0;
+    int tick_minute = clock_minute();
 
     for (;;) {
         scanline = wait_scan_window();
@@ -280,12 +427,23 @@ static void ui_task(void *arg)
         }
         prev_t0 = t0;
 
-        if (t0 >= next_tick) {
-            next_tick += 1000000;
+        if (!s_saver) {
+            if (next_tick < t0 - 100000) {
+                next_tick = t0;     /* after a long idle the 1 Hz tick phase restarts */
+            }
+            if (t0 >= next_tick) {
+                next_tick += 1000000;
+                const os_event_t tick = { .id = OS_EVT_TIME_TICK, .value = (int32_t)(t0 / 1000000) };
+                os_publish(&tick);
+            }
+        } else if (clock_minute() != tick_minute) {
+            /* Asleep the AOD clock shows HH:MM: one tick per minute is all that clock needs */
+            tick_minute = clock_minute();
             const os_event_t tick = { .id = OS_EVT_TIME_TICK, .value = (int32_t)(t0 / 1000000) };
             os_publish(&tick);
         }
         shell_frame(dt);
+        diag_frame_done();
         if (s_capture) {
             frame_snapshot(s_capture, NULL);
             s_capture = NULL;
@@ -338,6 +496,7 @@ static void ui_task(void *arg)
         rows_sent = dmg.y1 - dmg.y0;
         /* The gap before the next pass: flash writes stall both cores, so they go here */
         settings_flush();
+        diag_frame_done();      /* this iteration completed: feed the UI watchdog */
 
         win_ticks++;
         if (rows_sent > 0) {
@@ -358,18 +517,44 @@ static void ui_task(void *arg)
             if (!s_quiet) {
                 printf("STATS fps=%.2f frame_ms=%.2f scanline=%u touches=%lu down=%d x=%d y=%d"
                        " acquire_ms=%.2f render_ms=%.2f submit_ms=%.2f drain_ms=%.2f max_frame_ms=%.2f"
-                       " drawn=%lu rows=%.0f missed=%lu late=%lu cut=%lu %s\n",
+                       " drawn=%lu rows=%.0f missed=%lu late=%lu cut=%lu wake=%.1f %s\n",
                        (double)s_fps, win_busy_us / 1000.0 / n, scanline, (unsigned long)cst9220_report_count(),
                        cur.down ? 1 : 0, cur.x, cur.y, win_acquire_us / 1000.0 / n, win_render_us / 1000.0 / n,
                        win_submit_us / 1000.0 / n, win_drain_us / 1000.0 / n, win_max_us / 1000.0,
                        (unsigned long)win_drawn, win_rows / n, (unsigned long)win_missed,
-                       (unsigned long)win_late, (unsigned long)s_underruns_total, shell);
+                       (unsigned long)win_late, (unsigned long)s_underruns_total, (double)s_wakeups_per_s, shell);
             }
             fflush(stdout);
+            s_wakeups_per_s = (float)win_wakes * 1e6f / (float)(t1 - win_start);
             win_start = t1;
-            win_ticks = win_drawn = win_missed = win_late = 0;
+            win_ticks = win_drawn = win_missed = win_late = win_wakes = 0;
             win_rows = win_busy_us = win_max_us = 0;
             win_acquire_us = win_render_us = win_submit_us = win_drain_us = 0;
+        }
+
+        /* Power saver: asleep, the sleep ramp settled, nothing drawn and no finger down — wait
+         * for a wake instead of spinning. The AOD clock needs only the minute boundary (60 s);
+         * a notification carries every other wake at once: touch, any os_publish, PWR, a
+         * screenshot request. */
+        const bool saver = lock_sleeping() && os_setting_get(OS_SETTING_AOD_SAVER, 1) && lock_sleep_settled();
+        saver_apply(saver);
+        if (s_saver && rows_sent == 0) {
+            cst9220_sample_t cur = { 0 };
+            const bool down = cst9220_get_latest(&cur) && cur.down;
+            if (!down && !s_capture) {
+                cpu_full(false);    /* about to idle: no frame is in flight, the CPU may drop */
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ms_to_next_minute()));
+                const int64_t w = esp_timer_get_time();
+                win_wakes++;
+                prev_t0 = w;        /* the idle time is not a late frame and must not jump dt */
+                if (w >= s_saver_log_us) {
+                    s_saver_log_us = w + 300000000;
+                    char line[256];
+                    frame_power_stats(line, sizeof(line));   /* still at the sleeping clock */
+                    ESP_LOGI(TAG, "asleep: %s", line);
+                }
+                cpu_full(true);     /* before the next frame: it renders at 240 MHz */
+            }
         }
     }
 }
@@ -382,6 +567,15 @@ static void *ui_thread(void *arg)
 
 esp_err_t frame_start(void)
 {
+#if CONFIG_PM_ENABLE
+    const esp_err_t perr = esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "frame", &s_cpu_lock);
+    if (perr != ESP_OK) {
+        ESP_LOGW(TAG, "no CPU frequency lock: %s (frames may render at a reduced clock)",
+                 esp_err_to_name(perr));
+    }
+#endif
+    cpu_full(true);                                 /* DFS: 240 MHz for the first frame */
+    cst9220_set_report_hook(frame_wake);            /* a touch wakes the idling loop */
     s_capture_done = xSemaphoreCreateBinary();
     s_helper_done = xSemaphoreCreateBinary();
     ESP_RETURN_ON_FALSE(s_helper_done, ESP_ERR_NO_MEM, TAG, "frame buffers");

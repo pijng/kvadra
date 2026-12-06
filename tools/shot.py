@@ -29,7 +29,15 @@ def main():
     if not head:
         sys.exit("no answer")
     w, h = map(int, head.split()[1:3])
-    data = b"".join(base64.b64decode(l[2:]) for l in lines if l.startswith("S:"))
+    chunks = []
+    for l in lines:
+        if not l.startswith("S:"):
+            continue
+        try:
+            chunks.append(base64.b64decode(l[2:]))
+        except Exception:      # a log line slipped into the stream: the frame will be short
+            pass
+    data = b"".join(chunks)
     if len(data) != w * h * 2:
         sys.exit(f"got {len(data)} bytes, want {w * h * 2}")
     img = Image.frombytes("RGB", (w, h), bytes(_rgb(data)))

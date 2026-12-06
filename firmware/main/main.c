@@ -14,6 +14,9 @@ static const char *TAG = "main";
 
 void app_main(void)
 {
+    diag_start();
+    diag_stage("boot");
+
     const esp_err_t board_err = board_init();
 
     co5300_config_t lcd = CO5300_CONFIG_DEFAULT();
@@ -27,6 +30,8 @@ void app_main(void)
     }
 
     const bool touch_ok = board_err == ESP_OK && cst9220_init(board_i2c_bus()) == ESP_OK;
+
+    diag_stage("board");
 
     /* Parsed by tools/emu_smoke.py */
     printf("BOOT ok panel_id=%02x%02x%02x touch=%s\n", id[0], id[1], id[2], touch_ok ? "ok" : "missing");

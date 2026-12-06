@@ -397,6 +397,7 @@ static void fire(const os_alarm_t *a)
         xTaskNotifyGive(A.snd_task);
     }
     ESP_LOGI(TAG, "alarm %u fired (%02u:%02u)", a->id, a->hour, a->minute);
+    diag_stage("alarm");
     publish_state(a->id, "fired");
 }
 
