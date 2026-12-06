@@ -22,7 +22,6 @@
 #define WIFI_SCAN_MAX       24          /* scan buffer; the list shows 12 without the current net */
 #define WIFI_SCAN_EVERY_S   10
 #define WIFI_SCAN_TIMEOUT_S 8
-#define WIFI_FOOTER_H       48          /* two caption lines under the switch group */
 #define BT_DEV_MAX          16
 #define BT_SCAN_S           8
 #define BT_SCAN_TIMEOUT_S   10
@@ -96,7 +95,7 @@ static struct {
     size_t wifi_nets_count;
     bool wifi_scanning, wifi_failed;
     int wifi_scan_ticks, wifi_scan_in;
-    int wifi_sleep_y;                   /* row y of «Wi-Fi в сне» in the current body */
+    int wifi_sleep_y;                   /* row y of «Wi-Fi во сне» in the current body */
     char wifi_error_ssid[33];
     char wifi_pw_title[TEXT_MAX], wifi_pw_ssid[33];
     /* Bluetooth screen (pointers are NULL while it is not open) */
@@ -595,17 +594,16 @@ static void wifi_rebuild(void)
         s.wifi_nets[s.wifi_nets_count++] = s.wifi_scan_all[i];
     }
 
-    const int rows = (linked ? 2 : 1) + 1;
+    const int rows = linked ? 3 : 2;
     kit_group(page, Y0, rows);
     switch_row(page, Y0, "Wi-Fi", &s.wifi, OS_SETTING_WIFI);
     kit_switch_set(&s.wifi, on, Y0);
+    switch_row(page, ROW(1), "Wi-Fi во сне", &s.wifi_sleep, OS_SETTING_WIFI_SLEEP);
+    kit_switch_set(&s.wifi_sleep, os_setting_get(OS_SETTING_WIFI_SLEEP, 0), ROW(1));
+    s.wifi_sleep_y = ROW(1);
     if (linked) {
-        wifi_current_row(page, ROW(1), &st);
+        wifi_current_row(page, ROW(2), &st);
     }
-    const int sleep_y = ROW(rows - 1);
-    switch_row(page, sleep_y, "Wi-Fi в сне", &s.wifi_sleep, OS_SETTING_WIFI_SLEEP);
-    kit_switch_set(&s.wifi_sleep, os_setting_get(OS_SETTING_WIFI_SLEEP, 0), sleep_y);
-    s.wifi_sleep_y = sleep_y;
     const int y = Y0 + rows * KIT_ROW_H;
     if (unavailable) {
         kit_footer(page, y, "Wi-Fi недоступен на этом устройстве", NULL);
@@ -616,8 +614,7 @@ static void wifi_rebuild(void)
         return;
     }
 
-    kit_footer(page, y, "Вкл.: связь и уведомления в сне. Выкл.:", "радио гаснет, раз в 15 мин на 12 с.");
-    const int cap_y = y + WIFI_FOOTER_H + KIT_SECTION_GAP;
+    const int cap_y = y + KIT_SECTION_GAP;
     search_caption(page, cap_y, "СЕТИ", s.wifi_scanning);
     const int list_rows = s.wifi_nets_count ? (int)s.wifi_nets_count : (s.wifi_scanning ? 0 : 1);
     if (list_rows) {
@@ -963,7 +960,7 @@ static void open_display(os_node_t *node, void *ctx)
     kit_group(page, SAVER_Y, 1);
     switch_row(page, SAVER_Y, "Экономия в AOD", &s.saver, OS_SETTING_AOD_SAVER);
     kit_footer(page, SAVER_Y + KIT_ROW_H, "Реже обновляет экран, ниже частота",
-               "процессора. Wi-Fi — по «Wi-Fi в сне».");
+               "процессора. Wi-Fi — по «Wi-Fi во сне».");
     refresh();
 }
 

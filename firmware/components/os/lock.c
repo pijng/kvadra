@@ -69,13 +69,15 @@ static const char *TAG = "os.lock";
 typedef enum { DISP_ON, DISP_AOD, DISP_OFF } disp_t;
 typedef enum { ACT_NONE, ACT_POWER_OFF, ACT_RESTART } action_t;
 
-/* One weather line: an icon of the condition and «+2° Ясно» / «−5° Снег»; hidden without data */
+/* One weather line: an icon of the condition and «+2° Ясно» / «−5° Снег»; hidden without data.
+ * The AOD layout is two rows instead: the icon with «+2°» over the condition («Ясно») */
 #define WEATHER_ICONS       9           /* OS_ICON_W_SUN .. OS_ICON_W_DRIZZLE, in that order */
 _Static_assert(OS_ICON_W_DRIZZLE - OS_ICON_W_SUN == WEATHER_ICONS - 1, "weather icons are contiguous");
 
 typedef struct {
-    os_node_t *group, *text, *icon[WEATHER_ICONS];
+    os_node_t *group, *text, *text2, *icon[WEATHER_ICONS];
     int iw, ih;                 /* icon size: all OS_ICON_W_* are 26x26 */
+    bool aod;                   /* AOD layout: «+2°» beside the icon, the condition centred below */
 } weather_line_t;
 
 static const int8_t SHIFT[][2] = { { 0, 0 }, { 4, -3 }, { -3, 4 }, { 5, 5 }, { -4, -4 }, { 2, -5 }, { -5, 2 }, { 3, 3 } };
@@ -186,20 +188,29 @@ static int weather_icon_index(uint8_t code)
     return 3;
 }
 
-static void weather_line_create(os_node_t *parent, weather_line_t *l)
+static void weather_line_create(os_node_t *parent, weather_line_t *l, bool aod)
 {
+    const os_font_t font = aod ? OS_FONT_HEADLINE : OS_FONT_BODY;
+    const os_color_t color = aod ? AOD_COLOR : OS_COLOR_SECONDARY;
+    l->aod = aod;
     l->group = os_node_group(parent, W / 2, WEATHER_Y);
-    l->text = os_node_text(l->group, 0, 0, OS_FONT_BODY, OS_ALIGN_LEFT, OS_COLOR_SECONDARY, "");
+    l->text = os_node_text(l->group, 0, 0, font, OS_ALIGN_LEFT, color, "");
+    if (aod) {
+        /* The condition under the icon + temperature row, in the AOD date style */
+        l->text2 = os_node_text(l->group, 0, os_font_height(font), font, OS_ALIGN_CENTER, color, "");
+    }
     os_icon_size(OS_ICON_W_SUN, &l->iw, &l->ih);
-    const int top = (os_font_height(OS_FONT_BODY) - l->ih) / 2;
+    const int top = (os_font_height(font) - l->ih) / 2;
     for (int i = 0; i < WEATHER_ICONS; i++) {
-        l->icon[i] = os_node_icon(l->group, 0, top, (os_icon_t)(OS_ICON_W_SUN + i), OS_COLOR_SECONDARY);
+        l->icon[i] = os_node_icon(l->group, 0, top, (os_icon_t)(OS_ICON_W_SUN + i), color);
         os_node_set_visible(l->icon[i], false);
     }
     os_node_set_visible(l->group, false);
 }
 
-/* «+2° Ясно», «−5° Снег»; older than 2 h the temperature is replaced by «—» */
+/* Lock line: «+2° Ясно», «−5° Снег», the temperature replaced by «—» when older than 2 h.
+ * AOD: «+2°» beside the icon and «Ясно» centred under it; the icon and text are vertically
+ * centred against each other in one HEADLINE row */
 static void weather_line_show(weather_line_t *l, const os_weather_t *w)
 {
     if (!l->group) {
@@ -209,22 +220,42 @@ static void weather_line_show(weather_line_t *l, const os_weather_t *w)
         os_node_set_visible(l->group, false);
         return;
     }
-    char buf[80];
-    if (w->updated_s >= WEATHER_STALE_S) {
-        snprintf(buf, sizeof(buf), "— %s", os_weather_text(w->code));
-    } else {
-        const int t = w->temp_c;
-        snprintf(buf, sizeof(buf), "%s%d° %s", t > 0 ? "+" : t < 0 ? "−" : "", t < 0 ? -t : t,
-                 os_weather_text(w->code));
-    }
+    const char *condition = os_weather_text(w->code);
+    const bool stale = w->updated_s >= WEATHER_STALE_S;
+    const int t = w->temp_c;
+    const char *sign = t > 0 ? "+" : t < 0 ? "−" : "";
+    const int abs_t = t < 0 ? -t : t;
     const int icon = weather_icon_index(w->code);
     for (int i = 0; i < WEATHER_ICONS; i++) {
         os_node_set_visible(l->icon[i], i == icon);
     }
-    os_node_set_text(l->text, buf);
-    const int total = l->iw + WEATHER_ICON_GAP + os_text_width(OS_FONT_BODY, buf);
-    os_node_set_pos(l->group, (W - total) / 2, WEATHER_Y);
-    os_node_set_pos(l->text, l->iw + WEATHER_ICON_GAP, 0);
+    if (l->aod) {
+        const os_font_t font = OS_FONT_HEADLINE;
+        char temp[24];
+        if (stale) {
+            snprintf(temp, sizeof(temp), "—");
+        } else {
+            snprintf(temp, sizeof(temp), "%s%d°", sign, abs_t);
+        }
+        os_node_set_text(l->text, temp);
+        os_node_set_text(l->text2, condition);
+        /* The icon + temperature pair is centred as a block; the condition sits exactly on W / 2 */
+        const int total = l->iw + WEATHER_ICON_GAP + os_text_width(font, temp);
+        os_node_set_pos(l->group, W / 2 - total / 2, WEATHER_Y);
+        os_node_set_pos(l->text, l->iw + WEATHER_ICON_GAP, 0);
+        os_node_set_pos(l->text2, total / 2, os_font_height(font));
+    } else {
+        char buf[80];
+        if (stale) {
+            snprintf(buf, sizeof(buf), "— %s", condition);
+        } else {
+            snprintf(buf, sizeof(buf), "%s%d° %s", sign, abs_t, condition);
+        }
+        os_node_set_text(l->text, buf);
+        const int total = l->iw + WEATHER_ICON_GAP + os_text_width(OS_FONT_BODY, buf);
+        os_node_set_pos(l->group, (W - total) / 2, WEATHER_Y);
+        os_node_set_pos(l->text, l->iw + WEATHER_ICON_GAP, 0);
+    }
     os_node_set_visible(l->group, true);
 }
 
@@ -244,7 +275,7 @@ void lock_create_screen(os_node_t *parent)
     L.layer = os_node_group(parent, 0, 0);
     scene_image(L.layer, 0, 0, W, H, WALLPAPER_W, WALLPAPER_H, wallpaper_dimmed());
     clock_nodes(L.layer, OS_COLOR_TEXT, OS_COLOR_TEXT, &L.date, &L.clock);
-    weather_line_create(L.layer, &L.wx);
+    weather_line_create(L.layer, &L.wx, false);
     os_node_rect(L.layer, HOME_BAR_X(HOME_BAR_W), HOME_BAR_Y, HOME_BAR_W, HOME_BAR_H, HOME_BAR_R, OS_COLOR_TEXT);
     os_node_set_visible(L.layer, false);
     L.slide = (spring_t){ .x = -H, .target = -H };
@@ -401,7 +432,7 @@ void lock_create_top(os_node_t *parent)
         sky_create(L.aod);
     }
     clock_nodes(L.aod, AOD_COLOR, AOD_COLOR, &L.aod_date, &L.aod_clock);
-    weather_line_create(L.aod, &L.aod_wx);
+    weather_line_create(L.aod, &L.aod_wx, true);
     weather_update();       /* both lines exist now: show what the store already has */
     os_node_set_visible(L.aod, false);
     /* The ringing screen, over the sleep cover and the AOD clock */
