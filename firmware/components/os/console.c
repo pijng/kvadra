@@ -662,6 +662,14 @@ static void run(char *line)
                        BAT_CAPACITY_MAH);
             }
         }
+        int sspan = 0, drop = 0;
+        const float sess = power_drain_session(&sspan, &drop);
+        if (isnan(sess)) {
+            printf("session: — (needs two minutes on the battery)\n");
+        } else {
+            printf("session: %d %% in %d min (%.1f %% per hour, ~%.0f mA at %d mAh)\n", drop, sspan,
+                   (double)sess, (double)(sess * (float)BAT_CAPACITY_MAH / 100.0f), BAT_CAPACITY_MAH);
+        }
         printf("ok bat\n");
         return;
     } else if (!strcmp(line, "pmuw") && arg) {

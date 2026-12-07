@@ -25,10 +25,11 @@
 #define BATTERY_FAST_MS     500     /* while the gauge has no reading yet */
 #define BATTERY_FAST_TRIES  20      /* 10 s of patience before a 0 % reading is taken as real */
 
-/* Drain history: one entry a minute, two hours. The AXP2101 has no current ADC (its ADC block
+/* Drain history: one entry a minute, twelve hours. The AXP2101 has no current ADC (its ADC block
  * is vbat, TS, vbus, vsys, tdie only), so the fuel gauge over time is the one systemic battery
- * measurement this board has. */
-#define BAT_LOG             120
+ * measurement this board has — and its percent is not linear in charge, so the honest number is
+ * the whole run from unplugging, not a two-hour slope quoted as mA. */
+#define BAT_LOG             720
 #define BAT_LOG_US          60000000
 
 static const char *TAG = "os.power";
@@ -91,6 +92,37 @@ float power_drain_span(int minutes, int *span_min)
 float power_drain(int minutes)
 {
     return power_drain_span(minutes, NULL);
+}
+
+/* The current battery session from its first sample: the number a user cares about («unplugged
+ * at 94 %, 7.5 hours later 55 %»). NAN until there are two samples. */
+float power_drain_session(int *span_min, int *pct_drop)
+{
+    if (span_min) {
+        *span_min = 0;
+    }
+    if (pct_drop) {
+        *pct_drop = 0;
+    }
+    if (s_bat_n < 2) {
+        return NAN;
+    }
+    const int newest = (s_bat_head + BAT_LOG - 1) % BAT_LOG;
+    if (s_bat_pct[newest] < 0 || s_bat_pct[0] < 0) {
+        return NAN;
+    }
+    const uint32_t span = s_bat_min[newest] - s_bat_min[0];
+    if (span == 0) {
+        return NAN;
+    }
+    const int dh = s_bat_pct[0] - s_bat_pct[newest];       /* positive: the level fell */
+    if (span_min) {
+        *span_min = (int)span;
+    }
+    if (pct_drop) {
+        *pct_drop = dh;
+    }
+    return (float)dh * 60.0f / (float)span;
 }
 
 static bool reg_read(uint8_t reg, uint8_t *v)

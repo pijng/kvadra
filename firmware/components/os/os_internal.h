@@ -51,6 +51,8 @@ void power_dump_range(unsigned from, unsigned to);
 float power_drain(int minutes);
 /* Same, and the window the value is based on: a 1 % gauge over 10 min is worth ±6 %/h */
 float power_drain_span(int minutes, int *span_min);
+/* Whole battery session (12 h of history): %/h, the minutes covered and the points lost */
+float power_drain_session(int *span_min, int *pct_drop);
 void power_drain_reset(void);
 int power_vbat(void);
 
