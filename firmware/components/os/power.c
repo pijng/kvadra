@@ -210,8 +210,17 @@ static void power_task(void *arg)
                         snprintf(out[i], sizeof(d10), "%.1f", (double)v[i]);
                     }
                 }
-                ESP_LOGI(TAG, "battery %d%% %d mV uptime %u min, drain %s/%s/%s %% per hour",
-                         percent, bat_mv(), (unsigned)minute, d10, d30, d60);
+                int sess_span = 0, sess_drop = 0;
+                const float sess = power_drain_session(&sess_span, &sess_drop);
+                char session[48];
+                if (isnan(sess)) {
+                    snprintf(session, sizeof(session), "—");
+                } else {
+                    snprintf(session, sizeof(session), "%d %% in %d min (%.1f %% per hour)", sess_drop,
+                             sess_span, (double)sess);
+                }
+                ESP_LOGI(TAG, "battery %d%% %d mV uptime %u min, drain %s/%s/%s %% per hour, session %s",
+                         percent, bat_mv(), (unsigned)minute, d10, d30, d60, session);
             }
         }
         if (!have || charging != s_charging || delta >= 2 || delta <= -2 || now_us - last_pub_us > 60000000) {

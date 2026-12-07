@@ -48,6 +48,8 @@ static const char *TAG = "co5300";
 
 #define CMD_SLPOUT          0x11
 #define CMD_DISPOFF         0x28
+#define CMD_IDMOFF          0x38    /* idle mode: fewer colours, and on most DDICs a slower oscillator */
+#define CMD_IDMON           0x39
 #define CMD_DISPON          0x29
 #define CMD_CASET           0x2A
 #define CMD_PASET           0x2B
@@ -444,6 +446,12 @@ void co5300_set_brightness(uint8_t level)
 {
     assert(d.inited);
     cmd_idle(CMD_WRDISBV, &level, 1);
+}
+
+void co5300_set_idle(bool on)
+{
+    assert(d.inited);
+    cmd_idle(on ? CMD_IDMON : CMD_IDMOFF, NULL, 0);
 }
 
 void co5300_set_power(bool on)

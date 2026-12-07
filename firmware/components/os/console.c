@@ -60,6 +60,14 @@ static void run(char *line)
             printf("ok tz\n");
             return;
         }
+    } else if (!strcmp(line, "panel") && arg) {
+        if (!strcmp(arg, "idle 0") || !strcmp(arg, "idle 1")) {
+            co5300_set_idle(arg[5] == '1');
+            printf("ok panel %s\n", arg);
+            return;
+        }
+        printf("err usage: panel idle 0|1\n");
+        return;
     } else if (!strcmp(line, "madctl") && arg) {
         co5300_set_madctl((uint8_t)strtol(arg, NULL, 16));
         printf("ok madctl\n");

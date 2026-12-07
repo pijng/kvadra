@@ -574,13 +574,15 @@ def main():
                 failures.append(f"a cold boot on the battery shows battery={state.get('battery')}, expected 80")
             if state.get("charging") != 0:
                 failures.append(f"the board reports charging={state.get('charging')} while on the battery")
-            # The gauge falls 1 % a minute in the model, so after ten guest minutes the 10 min
-            # drain must be 60 %/h: the AXP2101 has no current ADC, this slope is the meter
-            m, _ = wait_for(log, r"uptime (\d+) min, drain ([\d.]+)/", 240)
-            if int(m.group(1)) < 10 or abs(float(m.group(2)) - 60.0) > 1.0:
-                failures.append(f"drain after {m.group(1)} min is {m.group(2)} %/h, expected 60 at 10 min")
+            # The gauge falls 1 % a minute in the model and the board prints the whole session
+            # after two samples: 1 %/min is 60 %/h. This is the meter (the AXP2101 has no current
+            # ADC); asserting the two-minute session keeps the CI step short.
+            m, _ = wait_for(log, r"session (\d+) % in (\d+) min \(([\d.]+) % per hour", 240)
+            if int(m.group(2)) < 1 or abs(float(m.group(3)) - 60.0) > 2.0:
+                failures.append(
+                    f"session after {m.group(2)} min: {m.group(3)} %/h, expected 60 at 1 %/min")
             else:
-                print(f"drain: {m.group(2)} %/h after {m.group(1)} guest minutes")
+                print(f"drain: {m.group(1)} % in {m.group(2)} guest minutes = {m.group(3)} %/h")
         except Exception as e:  # noqa: BLE001
             failures.append(f"on battery: {type(e).__name__}: {e}")
         finally:

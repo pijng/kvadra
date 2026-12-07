@@ -85,6 +85,11 @@ void co5300_set_brightness(uint8_t level);
 /* Display on (0x29) / off (0x28). */
 void co5300_set_power(bool on);
 
+/* Idle mode (CO5300 39h/38h): fewer colours and, on most DDICs, a slower display oscillator.
+ * A test knob for the AOD power budget: the AOD content is near-white on black, so the reduced
+ * colour depth does not show. */
+void co5300_set_idle(bool on);
+
 /* Memory access control (0x36): orientation of the picture on the glass */
 void co5300_set_madctl(uint8_t value);
 
